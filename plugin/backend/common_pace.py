@@ -145,11 +145,12 @@ class Pacer:
                 status, headers = answer.get("status_code"), answer.get("response_headers")
             else:  # common_replay.replay_send
                 status, headers = answer[0], answer[1]
-            if not self._refused(status, headers):
+            if not self.refused(status, headers):
                 return answer
         raise Throttled(f"the server answered {status} (too busy) {ATTEMPTS} times; not tested")
 
-    def _refused(self, status: Any, headers: Any) -> bool:
+    def refused(self, status: Any, headers: Any) -> bool:
+        """Take note of an answer. True when the server was too busy for the request."""
         asked = retry_after(headers) if status in (429, 503) else None
         self._plain_503 = self._plain_503 + 1 if status == 503 else 0
         if status == 429 or (status == 503 and (asked is not None or self._plain_503 >= PLAIN_503)):
@@ -171,6 +172,12 @@ class Pacer:
         pause = asked if asked is not None else min(LONGEST_PAUSE, FIRST_PAUSE * 2 ** (self._in_a_row - 1))
         self._paused_until = max(self._paused_until, now + max(1.0, pause))
         self._reason = f"the server answered {status}" + (" and asked for this pause" if asked is not None else "")
+
+    def burst(self, count: int) -> None:
+        """Count requests that were sent together: what follows waits until the
+        average is back within the rate."""
+        rate = max(MIN_RATE, self._rate * self._slow)
+        self._last = time.monotonic() + (count - 1) / rate
 
     def paused_for(self) -> float:
         return max(0.0, self._paused_until - time.monotonic())

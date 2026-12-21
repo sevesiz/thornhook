@@ -14,6 +14,7 @@
         <button type="button" data-panel="session">Session</button>
         <button type="button" data-panel="checks">Checks</button>
         <button type="button" data-panel="rules">Rules</button>
+        <button type="button" data-panel="race">Race</button>
         <button type="button" data-panel="sequencer">Sequencer</button>
         <button type="button" data-panel="scripts">Scripts</button>
       </nav>
@@ -211,6 +212,20 @@
       </div>
     </section>
 
+    <section id="race" class="panel" hidden>
+      <h3>Requests</h3>
+      <p class="muted">For limits that are checked and then used up: a coupon, a balance, one vote per user. Send the group in turn once to see the normal result, then at once: more successes than the limit allows is a race condition. It may really spend, buy or delete, so use test accounts. "At once" exceeds the request rate for a moment.</p>
+      <div id="ra-entries"></div>
+      <div class="row">
+        <button id="ra-together" type="button" disabled>Send at once</button>
+        <button id="ra-turn" type="button" disabled>Send one after another</button>
+        <span id="ra-over" class="ui-error" hidden></span>
+      </div>
+      <p id="ra-error" class="ui-error"></p>
+      <h3>Results</h3>
+      <div id="ra-runs"></div>
+    </section>
+
     <section id="scripts" class="panel" hidden>
       <div class="row">
         <button id="scr-refresh" type="button">Refresh</button>
@@ -234,6 +249,7 @@
     <script src="session.js"></script>
     <script src="checks.js"></script>
     <script src="rules.js"></script>
+    <script src="race.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

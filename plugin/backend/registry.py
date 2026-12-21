@@ -17,10 +17,11 @@ from __future__ import annotations
 
 from .authz import SPEC as AUTHZ
 from .checks import SPEC as CHECKS
+from .race import SPEC as RACE
 from .rules import SPEC as RULES
 from .scripts import SPEC as SCRIPTS
 from .sequencer import SPEC as SEQUENCER
 from .session import SPEC as SESSION
 from .spec import ModuleSpec
 
-MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SESSION, CHECKS, RULES, SEQUENCER, SCRIPTS)
+MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SESSION, CHECKS, RULES, RACE, SEQUENCER, SCRIPTS)

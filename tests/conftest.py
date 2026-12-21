@@ -52,6 +52,12 @@ class _Free:
     def paused_for(self) -> float:
         return 0.0
 
+    def burst(self, count: int) -> None:
+        pass
+
+    def refused(self, status, headers) -> bool:
+        return False
+
 
 FREE = _Free()
 

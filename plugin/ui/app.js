@@ -60,6 +60,9 @@ async function readContext() {
   } else if (context.module === 'rules') {
     show('rules');
     window.ThornhookRules.select(context.flow_id);
+  } else if (context.module === 'race') {
+    show('race');
+    window.ThornhookRace.refresh();
   } else if (context.module === 'session') {
     show('session');
     window.ThornhookSession.pickLogin(context.login_flow);
@@ -80,6 +83,7 @@ document.getElementById('nav').addEventListener('click', (event) => {
   if (panel === 'session') window.ThornhookSession.refresh();
   if (panel === 'checks') window.ThornhookChecks.refresh();
   if (panel === 'rules') window.ThornhookRules.refresh();
+  if (panel === 'race') window.ThornhookRace.refresh();
 });
 document.getElementById('refresh').addEventListener('click', refresh);
 for (const input of document.querySelectorAll('.pace')) input.addEventListener('change', async () => {

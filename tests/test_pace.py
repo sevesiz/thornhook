@@ -219,7 +219,7 @@ async def test_answers_already_under_way_count_as_one_event(monkeypatch) -> None
     Clock(monkeypatch)
     pacer = pace.Pacer(lambda: 10)
     for _ in range(5):
-        pacer._refused(429, [["Retry-After", "10"]])
+        pacer.refused(429, [["Retry-After", "10"]])
     assert pacer.state()["speed_percent"] == 50
 
 
@@ -237,7 +237,7 @@ async def test_a_single_503_is_an_answer_a_run_of_them_is_load(monkeypatch) -> N
 @pytest.mark.asyncio
 async def test_resume_ends_a_long_pause() -> None:
     pacer = pace.Pacer(lambda: 50)
-    pacer._refused(429, [["Retry-After", "3600"]])
+    pacer.refused(429, [["Retry-After", "3600"]])
     waiting = asyncio.create_task(pacer.wait())
     await asyncio.sleep(0.05)
     assert not waiting.done() and pacer.state()["paused_for"] > 3500
@@ -280,3 +280,14 @@ async def test_too_busy_is_never_taken_for_a_verdict(monkeypatch) -> None:
     assert await check.tracked("check-cors", check.cors)(scan) == []
     assert "not tested" in check.runs[("check-cors", "f")]["error"] and warnings
     assert clock.now > 1000
+
+
+@pytest.mark.asyncio
+async def test_a_burst_is_paid_back(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 5)
+    await pacer.wait()
+    pacer.burst(20)
+    before = clock.now
+    await pacer.wait()
+    assert clock.now - before == pytest.approx(4.0)  # 20 requests at 5 per second
