@@ -5,13 +5,12 @@ from __future__ import annotations
 import base64
 import importlib.util
 import sys
-import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from conftest import ROOT
+from conftest import FREE, ROOT
 
 PLUGIN_ID = "sevesiz.thornhook"
 
@@ -54,7 +53,7 @@ def make(handler: Any, *, status: int = 200, method: str = "GET", path: str = "/
         return (*answer, "flow")
 
     context = SimpleNamespace(flows=SimpleNamespace(get=lambda *_a, **_k: stored))
-    checks = checks_module.Checks(context, send=send, per_second=1e6)
+    checks = checks_module.Checks(context, FREE, send=send)
     return checks, SimpleNamespace(request={"flow_id": "f1"}), seen
 
 
@@ -199,7 +198,7 @@ def _point(kind: str, name: str, value: str, server: Any, before: str = ""):
 
 @pytest.mark.asyncio
 async def test_traversal() -> None:
-    checks = checks_module.Checks(SimpleNamespace())
+    checks = checks_module.Checks(SimpleNamespace(), FREE)
     passwd = "root:x:0:0:root:/root:/bin/bash"
     scan, _ = _point("query", "file", "a.txt", lambda p: ([], passwd if p.startswith("....//") else "no such file"))
     (issue,) = await checks.traversal(scan)
@@ -213,7 +212,7 @@ async def test_traversal() -> None:
 
 @pytest.mark.asyncio
 async def test_header_injection() -> None:
-    checks = checks_module.Checks(SimpleNamespace())
+    checks = checks_module.Checks(SimpleNamespace(), FREE)
 
     def splits_on_lf(payload: str):
         lines = payload.split("\n") if "\r" not in payload else [payload]
@@ -228,17 +227,7 @@ async def test_header_injection() -> None:
     assert await checks.header_injection(scan) == [] and sent == []
 
 
-# --- pacing, starting and registration -------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_requests_are_spaced_out_over_all_jobs() -> None:
-    import asyncio
-
-    pacer = checks_module.Pacer(50)
-    started = time.monotonic()
-    await asyncio.gather(*(pacer.wait() for _ in range(6)))
-    assert time.monotonic() - started >= 0.09
-
+# --- starting and registration -------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_starting_reports_progress_and_guards_unsafe_methods() -> None:

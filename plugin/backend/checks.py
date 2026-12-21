@@ -8,13 +8,13 @@ They are ordinary Lanius active checks: they run only when a scan is started,
 from the Issues tab or from the Thornhook tab. The two that fill insertion
 points send through the scan job. The others need more than the job's sender
 allows (a changed path, or a header together with a cache buster), so they
-resend through the engine themselves, GET and HEAD only, at most
-REQUESTS_PER_SECOND over all jobs. Lanius's scope guard sees those too.
+resend through the engine themselves, GET and HEAD only; Lanius's scope
+guard sees those too. Every request of every check also waits for the
+project's Thornhook rate (common_pace.py).
 """
 
 from __future__ import annotations
 
-import asyncio
 import secrets
 import time
 from collections import OrderedDict
@@ -44,10 +44,10 @@ from .checks_logic import (
     with_cache_buster,
     with_path,
 )
+from .common_pace import Pacer, shared_pacer
 from .common_replay import replay_send, stored_request
 from .spec import ModuleSpec
 
-REQUESTS_PER_SECOND = 5.0
 READ_METHODS = ("GET", "HEAD")
 POINT_KINDS = ("query", "form", "json", "path")
 MAX_RUNS = 50
@@ -59,27 +59,12 @@ class ChecksError(ValueError):
     pass
 
 
-class Pacer:
-    """Spaces requests out over every job that shares it."""
-
-    def __init__(self, per_second: float) -> None:
-        self.interval = 1.0 / per_second
-        self.next = 0.0
-
-    async def wait(self) -> None:
-        now = time.monotonic()
-        at = max(now, self.next)
-        self.next = at + self.interval
-        if at > now:
-            await asyncio.sleep(at - now)
-
-
 class Checks:
-    def __init__(self, context: PluginContext, send: Any = None, per_second: float = REQUESTS_PER_SECOND) -> None:
+    def __init__(self, context: PluginContext, pacer: Pacer, send: Any = None) -> None:
         self.context = context
         # Sent as Replay, so a session handling rule keeps the probes logged in.
         self.send = send or (lambda *args: replay_send(*args, source="replay"))
-        self.pacer = Pacer(per_second)
+        self.pacer = pacer
         self.runs: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
     # -- plumbing ----------------------------------------------------------------------
@@ -219,6 +204,7 @@ class Checks:
             return []
         before = str(scan.request.get("response_body") or "")
         for payload in TRAVERSAL_PAYLOADS:
+            await self.pacer.wait()
             response = await scan.send(payload)
             leaked = file_leak(str(response.get("response_body") or ""), before)
             if leaked:
@@ -236,6 +222,7 @@ class Checks:
             return []
         marker = f"X-Thornhook-{secrets.token_hex(4)}"
         for payload in split_payloads(point.base_value, marker):
+            await self.pacer.wait()
             response = await scan.send(payload)
             if has_header(response.get("response_headers") or [], marker):
                 return [ScanIssue(
@@ -294,7 +281,7 @@ class Checks:
             self.runs[key] = entry
             try:
                 job = await self.context.scanner.start(
-                    check_id, flow_id, concurrency=2, requests_per_second=REQUESTS_PER_SECOND)
+                    check_id, flow_id, concurrency=2, requests_per_second=await self.pacer.rate())
                 entry["total"] = int(job.get("total") or 1)
             except Exception as exc:  # no insertion points, out of scope, scanner off
                 entry["error"] = str(exc) or type(exc).__name__
@@ -317,7 +304,7 @@ CATALOGUE: tuple[tuple[str, str, str, bool], ...] = (
 
 
 def start(context: PluginContext) -> list[Any]:
-    checks = Checks(context)
+    checks = Checks(context, shared_pacer(context))
     handlers = {
         "check-cors": checks.cors, "check-host": checks.host_override, "check-bypass": checks.access_bypass,
         "check-traversal": checks.traversal, "check-header-injection": checks.header_injection,

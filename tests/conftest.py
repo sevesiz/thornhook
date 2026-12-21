@@ -37,6 +37,19 @@ class FakeAddons:
         self.items.remove(obj)
 
 
+class _Free:
+    """A pacer without a limit, for tests that are not about the rate."""
+
+    async def wait(self) -> None:
+        pass
+
+    async def rate(self) -> float:
+        return 50.0
+
+
+FREE = _Free()
+
+
 @pytest.fixture
 def host(tmp_path):
     """The real Lanius plugin host with Thornhook installed from its archive."""

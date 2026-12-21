@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from conftest import ROOT
+from conftest import FREE, ROOT
 
 PLUGIN_ID = "sevesiz.thornhook"
 
@@ -271,7 +271,7 @@ def _sequencer():
 @pytest.mark.asyncio
 async def test_live_check_collects_the_requested_number() -> None:
     LiveCapture, Sequencer = _sequencer()
-    sequencer = Sequencer(context=None)
+    sequencer = Sequencer(None, FREE)
     capture = LiveCapture(location={"kind": "cookie", "name": "SID"}, target=40, concurrency=4)
     sequencer.live["flow-1"] = capture
     scan = FakeScan([secrets.token_hex(8) for _ in range(100)])
@@ -283,7 +283,7 @@ async def test_live_check_collects_the_requested_number() -> None:
 @pytest.mark.asyncio
 async def test_live_check_stops_on_a_send_error() -> None:
     LiveCapture, Sequencer = _sequencer()
-    sequencer = Sequencer(context=None)
+    sequencer = Sequencer(None, FREE)
     capture = LiveCapture(location={"kind": "cookie", "name": "SID"}, target=40, concurrency=3)
     sequencer.live["flow-1"] = capture
     await sequencer.live_check(FakeScan([secrets.token_hex(8) for _ in range(100)], fail_after=10))
@@ -295,5 +295,5 @@ async def test_live_check_stops_on_a_send_error() -> None:
 async def test_live_check_without_a_capture_does_nothing() -> None:
     _LiveCapture, Sequencer = _sequencer()
     scan = FakeScan([])
-    assert await Sequencer(context=None).live_check(scan) is None
+    assert await Sequencer(None, FREE).live_check(scan) is None
     assert scan.sent == 0

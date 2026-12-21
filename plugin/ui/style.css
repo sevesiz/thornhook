@@ -166,3 +166,7 @@ details {
 label.field {
   display: block;
 }
+
+#rate {
+  width: 5em;
+}

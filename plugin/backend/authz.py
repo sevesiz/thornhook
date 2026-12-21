@@ -34,6 +34,7 @@ from .authz_compare import (
     validate_profile,
     verdict,
 )
+from .common_pace import Pacer, shared_pacer
 from .common_replay import replay_send as common_send, stored_request
 from .spec import ModuleSpec
 
@@ -64,8 +65,9 @@ async def replay_send(method: str, url: str, headers: list[list[str]], body: byt
 
 
 class Authz:
-    def __init__(self, context: PluginContext, send: Sender = replay_send) -> None:
+    def __init__(self, context: PluginContext, pacer: Pacer, send: Sender = replay_send) -> None:
         self.context = context
+        self.pacer = pacer
         self.send = send
         self.queue: asyncio.Queue[dict[str, Any]] | None = None
         self.workers: list[Any] = []
@@ -200,6 +202,7 @@ class Authz:
         outcomes = []
         for profile in self.profiles(config):
             headers = apply_profile(item["headers"], profile)
+            await self.pacer.wait()
             try:
                 status, response_headers, body, flow_id = await self.send(
                     item["method"], item["url"], headers, item["body"], item.get("http_version") or "HTTP/1.1"
@@ -266,7 +269,7 @@ class Authz:
         flow_id = event.get("flow_id")
         if not isinstance(flow_id, str) or not flow_id:
             raise AuthzError("no request given")
-        return dict(await self.context.scanner.start(REPORT_CHECK, flow_id, concurrency=1, requests_per_second=2.0))
+        return dict(await self.context.scanner.start(REPORT_CHECK, flow_id, concurrency=1, requests_per_second=await self.pacer.rate()))
 
     async def report_check(self, scan: ActiveScanContext) -> list[ScanIssue]:
         """Request-level active check: test again and report what is still open."""
@@ -325,7 +328,7 @@ class _Addon:
 
 
 def start(context: PluginContext) -> list[Any]:
-    authz = Authz(context)
+    authz = Authz(context, shared_pacer(context))
     actions = context.actions
     actions.register("authz-test", "Test authorization with Thornhook", authz.test_flow, locations=("history", "flow", "request"))
     actions.register("authz-state", "Authorization: settings", authz.state, locations=("plugin",))

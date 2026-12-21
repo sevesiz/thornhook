@@ -30,6 +30,7 @@ async function refresh() {
   try {
     const status = await invoke('status');
     document.getElementById('version').textContent = `${status.version} (SDK ${status.sdk})`;
+    document.getElementById('rate').value = status.requests_per_second;
     list.replaceChildren(...status.modules.map(moduleItem));
   } catch (reason) {
     list.replaceChildren(Object.assign(document.createElement('li'), { className: 'ui-error', textContent: String(reason) }));
@@ -76,6 +77,18 @@ document.getElementById('nav').addEventListener('click', (event) => {
   if (panel === 'checks') window.ThornhookChecks.refresh();
 });
 document.getElementById('refresh').addEventListener('click', refresh);
+document.getElementById('rate').addEventListener('change', async (event) => {
+  const state = document.getElementById('rate-state');
+  try {
+    const saved = await invoke('rate', { requests_per_second: event.target.valueAsNumber });
+    event.target.value = saved.requests_per_second;
+    state.className = 'muted';
+    state.textContent = 'saved';
+  } catch (reason) {
+    state.className = 'ui-error';
+    state.textContent = String(reason.message ?? reason);
+  }
+});
 show('overview');
 void loadTheme().then(refresh).then(readContext);
 setInterval(readContext, 1000);

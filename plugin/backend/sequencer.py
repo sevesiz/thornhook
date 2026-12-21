@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext
 
+from .common_pace import Pacer, shared_pacer
 from .sequencer_analysis import SampleError, analyze as analyze_sample
 from .sequencer_extract import candidates, extract, needs_body, validate
 from .spec import ModuleSpec
@@ -75,8 +76,9 @@ def _request_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 class Sequencer:
-    def __init__(self, context: PluginContext) -> None:
+    def __init__(self, context: PluginContext, pacer: Pacer) -> None:
         self.context = context
+        self.pacer = pacer
         self.live: dict[str, LiveCapture] = {}
 
     # -- actions --------------------------------------------------------------
@@ -193,6 +195,7 @@ class Sequencer:
                         return
                     pending -= 1
                 try:
+                    await self.pacer.wait()
                     response = await scan.send_with()
                 except Exception as exc:  # job limit, cancellation, network
                     capture.error = str(exc) or type(exc).__name__
@@ -232,7 +235,7 @@ class Sequencer:
 
 
 def start(context: PluginContext) -> list[Any]:
-    sequencer = Sequencer(context)
+    sequencer = Sequencer(context, shared_pacer(context))
     actions = context.actions
     actions.register("sequencer-open", "Send to Thornhook Sequencer", sequencer.open,
                      locations=("history", "flow", "response"))

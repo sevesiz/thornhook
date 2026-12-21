@@ -6,6 +6,7 @@ from typing import Any, Mapping, Sequence
 
 from lanius_sdk import PluginContext, SettingDefinition
 
+from .common_pace import RATE_KEY, RATE_SETTING, clamp, set_rate
 from .registry import MODULES
 from .spec import ModuleSpec, setting_key
 
@@ -20,6 +21,7 @@ class Toolkit:
 
     def start(self) -> list[Any]:
         self.context.settings.define(
+            RATE_SETTING,
             *(
                 SettingDefinition(
                     setting_key(module.id),
@@ -44,13 +46,18 @@ class Toolkit:
             self.status,
             locations=("plugin",),
         )
+        self.context.actions.register("rate", "Thornhook request rate", self.set_rate, locations=("plugin",))
         self.context.log.info("Thornhook %s started: %s", VERSION, ", ".join(self.started) or "no modules")
         return addons
+
+    def set_rate(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        return {"requests_per_second": set_rate(self.context, event.get("requests_per_second"))}
 
     def status(self, _event: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "version": VERSION,
             "sdk": self.context.api_version,
+            "requests_per_second": clamp(self.context.settings.get(RATE_KEY)),
             "modules": [
                 {
                     "id": module.id,

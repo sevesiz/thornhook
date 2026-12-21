@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from lanius_sdk import Disposable
 
-from conftest import ROOT
+from conftest import FREE, ROOT
 
 PLUGIN_ID = "sevesiz.thornhook"
 
@@ -141,7 +141,7 @@ def _flow(path: str = "/account", cookie: str = "s=alice", method: str = "GET"):
 async def test_captured_requests_are_tested_once_per_profile() -> None:
     send, calls = server({"s=alice": (200, b"<h1>Account of alice</h1>"), "s=bob": (200, b"<h1>Account of alice</h1>")})
     context = Context()
-    authz = authz_module.Authz(context, send=send)
+    authz = authz_module.Authz(context, FREE, send=send)
     with pytest.raises(authz_module.AuthzError, match="hosts"):
         authz.save_config({"running": True})
     authz.save_config({"hosts": ["app.test"], "profiles": [{"id": "bob", "name": "Bob", "set": [["Cookie", "s=bob"]]}], "running": True})
@@ -172,7 +172,7 @@ async def test_captured_requests_are_tested_once_per_profile() -> None:
 
 @pytest.mark.asyncio
 async def test_masked_values_survive_a_save() -> None:
-    authz = authz_module.Authz(Context(), send=server({})[0])
+    authz = authz_module.Authz(Context(), FREE, send=server({})[0])
     secret = "session=0123456789abcdef"
     authz.save_config({"hosts": ["app.test"], "profiles": [{"id": "bob", "name": "Bob", "set": [["Cookie", secret]]}]})
     shown = authz.state({})["profiles"][0]
@@ -194,7 +194,7 @@ def test_results_recorded_from_threads_are_all_kept() -> None:
 
     context = Context()
     context.storage = SlowStorage()
-    authz = authz_module.Authz(context, send=server({})[0])
+    authz = authz_module.Authz(context, FREE, send=server({})[0])
     threads = [threading.Thread(target=authz._record, args=({"n": n, "results": []},)) for n in range(8)]
     for thread in threads:
         thread.start()
@@ -216,7 +216,7 @@ def _stored(method: str = "GET") -> dict[str, Any]:
 async def test_report_check_raises_issues_for_access_that_is_not_refused() -> None:
     send, calls = server({"": (200, b"<h1>Account of alice</h1>"), "s=bob": (403, b"no")})
     context = Context({"f1": _stored(), "f2": _stored("DELETE")})
-    authz = authz_module.Authz(context, send=send)
+    authz = authz_module.Authz(context, FREE, send=send)
     authz.save_config({"hosts": ["app.test"], "profiles": [{"id": "bob", "name": "Bob", "set": [["Cookie", "s=bob"]]}]})
 
     class Scan:

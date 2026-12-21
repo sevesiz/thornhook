@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from lanius_sdk import Disposable
 
-from conftest import ROOT
+from conftest import FREE, ROOT
 
 PLUGIN_ID = "sevesiz.thornhook"
 
@@ -166,7 +166,7 @@ async def test_expired_session_logs_in_once_and_later_requests_use_it() -> None:
         return 200, [["Set-Cookie", "sid=fresh; Path=/"]], b'<input name="csrf" value="c1">', "login-replay"
 
     context = Context({"login-flow": LOGIN})
-    session = session_module.Session(context, send=send)
+    session = session_module.Session(context, FREE, send=send)
     session.save({"rules": [RULE]})
 
     # Two expired answers in a row: one login.
@@ -206,7 +206,7 @@ async def test_a_later_expiry_logs_in_again_after_the_gap(monkeypatch) -> None:
         return 200, [["Set-Cookie", f"sid=s{len(logins)}"]], b"", f"login-{len(logins)}"
 
     context = Context({"login-flow": LOGIN})
-    session = session_module.Session(context, send=send)
+    session = session_module.Session(context, FREE, send=send)
     session.save({"rules": [RULE]})
     session.response(_flow(status=401))
     await asyncio.gather(*context.created)
@@ -231,7 +231,7 @@ async def test_login_reports_what_it_changed_even_if_the_hook_learned_first() ->
         session.response(reply)  # the engine runs the hook before the reply comes back
         return 200, [["Set-Cookie", "sid=fresh"]], b"", "login-1"
 
-    session = session_module.Session(context, send=send)
+    session = session_module.Session(context, FREE, send=send)
     session.save({"rules": [RULE]})
     assert (await session.login({"rule": "app"}))["learned"] == ["cookie sid"]
     assert (await session.login({"rule": "app"}))["learned"] == []
@@ -248,7 +248,7 @@ async def test_a_failed_login_does_not_block_the_next_one(monkeypatch) -> None:
         raise ConnectionError("refused")
 
     context = Context({"login-flow": LOGIN})
-    session = session_module.Session(context, send=send)
+    session = session_module.Session(context, FREE, send=send)
     session.save({"rules": [RULE]})
     session.response(_flow(status=401))
     await asyncio.gather(*context.created)
@@ -262,7 +262,7 @@ async def test_a_failed_login_does_not_block_the_next_one(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_form_body_is_rewritten_with_its_length() -> None:
     context = Context({})
-    session = session_module.Session(context, send=None)
+    session = session_module.Session(context, FREE, send=None)
     session.save({"rules": [{**RULE, "login": None}]})
     session.state["app"] = {"jar": {}, "values": {"csrf": "a-much-longer-token"}}
     flow = _flow()

@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from lanius_sdk import PluginApiError, PluginContext
 
+from .common_pace import Pacer, shared_pacer
 from .common_replay import replay_send, stored_request
 from .session_rules import RuleError, apply, covers, expired, learn, validate_rule
 from .spec import ModuleSpec
@@ -39,8 +40,9 @@ def _mask(value: str) -> str:
 
 
 class Session:
-    def __init__(self, context: PluginContext, send: Any = None) -> None:
+    def __init__(self, context: PluginContext, pacer: Pacer, send: Any = None) -> None:
         self.context = context
+        self.pacer = pacer
         self.send = send or (lambda *args: replay_send(*args, source="thornhook-session", marks={MARK: True}))
         self._rules: list[dict[str, Any]] | None = None
         self.state: dict[str, dict[str, Any]] = {}
@@ -171,6 +173,7 @@ class Session:
             raise SessionError(f"login request: {exc}") from exc
         # The response hook sees this reply too and may learn from it first, so
         # what the login changed is the difference from before it was sent.
+        await self.pacer.wait()
         before = self._flat(rule["id"])
         try:
             status, headers, body, flow_id = await self.send(
@@ -220,7 +223,7 @@ class _Addon:
 
 
 def start(context: PluginContext) -> list[Any]:
-    session = Session(context)
+    session = Session(context, shared_pacer(context))
     actions = context.actions
     actions.register("session-use-login", "Use as Thornhook login request", session.use_as_login,
                      locations=("history", "flow", "request"))
