@@ -52,12 +52,16 @@ async function readContext() {
   if (context.module === 'sequencer') {
     show('sequencer');
     window.ThornhookSequencer.select(context.flow_id);
+  } else if (context.module === 'scripts') {
+    show('scripts');
+    window.ThornhookScripts.analyzeFlow(context.flow_id);
   }
 }
 
 document.getElementById('nav').addEventListener('click', (event) => {
   const panel = event.target?.dataset?.panel;
   if (panel) show(panel);
+  if (panel === 'scripts') window.ThornhookScripts.refresh();
 });
 document.getElementById('refresh').addEventListener('click', refresh);
 show('overview');

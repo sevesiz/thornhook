@@ -1,0 +1,355 @@
+"""Scripts: review the JavaScript a site sends (the code-review module).
+
+A passive check reads every in-scope script and page as it is captured and
+keeps a per-host summary in the project: endpoints, secrets, DOM sinks and
+sources, postMessage listeners, libraries with known problems, and source
+maps. Findings that matter on their own become Issues. The Thornhook tab and
+MCP tools read the summary, and a script can be analyzed in full from HTTP
+history (the passive check sees at most the first 1 MiB of a body).
+
+Nothing here sends requests. A source map is analyzed when it is captured,
+for example after opening its URL through the proxy.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+from typing import Any, Iterable, Mapping
+
+from lanius_sdk import PluginApiError, PluginContext, ScanIssue
+
+from .scripts_analysis import (
+    MAX_ENDPOINTS,
+    analyze_text,
+    content_kind,
+    scripts_in,
+    source_map,
+    source_map_reference,
+)
+from .spec import ModuleSpec
+
+MAX_SCRIPTS_PER_HOST = 300
+MAX_SECRETS_PER_HOST = 200
+MAX_LISTENERS_PER_HOST = 100
+MAX_MAPS_PER_HOST = 100
+FULL_BODY_LIMIT = 16 * 1024 * 1024
+STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only, up to 128
+HOSTS_KEY = "scripts-hosts"
+
+
+class ScriptsError(ValueError):
+    pass
+
+
+def _url(snapshot: Mapping[str, Any]) -> str:
+    if snapshot.get("url"):
+        return str(snapshot["url"])
+    scheme = snapshot.get("scheme") or "http"
+    port = snapshot.get("port")
+    default = 443 if scheme == "https" else 80
+    authority = str(snapshot.get("host") or "") + ("" if port in (None, default) else f":{port}")
+    return f"{scheme}://{authority}{snapshot.get('path') or '/'}"
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()[:24]
+
+
+def _key(host: str) -> str:
+    return STORAGE_PREFIX + _digest(host)
+
+
+def _empty_summary() -> dict[str, Any]:
+    return {
+        "scripts": {}, "endpoints": [], "secrets": [], "sinks": {}, "sources": {},
+        "listeners": [], "libraries": {}, "advisories": [], "maps": [],
+    }
+
+
+def _decode_body(flow: Mapping[str, Any]) -> str:
+    """The full response body of a stored flow, decompressed, as text."""
+    raw = base64.b64decode(flow.get("response_body_base64") or "")
+    encoding = next(
+        (str(v).strip().lower() for k, v in flow.get("response_headers") or [] if str(k).lower() == "content-encoding"),
+        "",
+    )
+    if encoding and encoding != "identity":
+        from mitmproxy.net import encoding as codecs
+
+        try:
+            raw = codecs.decode(raw, encoding)
+        except (ValueError, TypeError) as exc:
+            raise ScriptsError(f"cannot decode a {encoding} body: {exc}") from exc
+    return raw.decode("utf-8", errors="replace")
+
+
+class Scripts:
+    def __init__(self, context: PluginContext) -> None:
+        self.context = context
+        self.lock = threading.Lock()
+        self._database: Mapping[str, Any] | None = None
+
+    @property
+    def database(self) -> Mapping[str, Any]:
+        if self._database is None:
+            try:
+                self._database = json.loads(self.context.resources.read_text("js_advisories.json"))
+            except (PluginApiError, OSError, ValueError):
+                self.context.log.warning("advisory list unavailable", exc_info=True)
+                self._database = {}
+        return self._database
+
+    # -- passive check ----------------------------------------------------------
+
+    def passive(self, snapshot: Mapping[str, Any]) -> list[ScanIssue]:
+        kind = content_kind(snapshot)
+        if kind is None:
+            return []
+        url = _url(snapshot)
+        host = str(snapshot.get("host") or "").lower()
+        body = str(snapshot.get("response_body") or "")
+        if kind == "source_map":
+            summary = source_map(body)
+            if summary is None:
+                return []
+            self._merge(host, url, maps=[{"url": url, **{k: v for k, v in summary.items() if k != "secrets"},
+                                          "endpoints": len(summary["endpoints"])}],
+                        endpoints=summary["endpoints"], secrets=summary["secrets"])
+            return self._map_issues(url, summary)
+        texts = scripts_in(snapshot)
+        if not texts:
+            return []
+        text = "\n;\n".join(texts)
+        result = analyze_text(text, self.database)
+        reference = source_map_reference(text, snapshot.get("response_headers") or [])
+        self._merge(host, url, result=result, reference=reference)
+        return self._issues(url, result)
+
+    # -- per-host summary in project storage ---------------------------------------
+
+    def _merge(
+        self, host: str, url: str, *, result: Mapping[str, Any] | None = None, reference: str | None = None,
+        maps: list[dict[str, Any]] | None = None, endpoints: Iterable[str] = (),
+        secrets: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
+        with self.lock:
+            key = _key(host)
+            summary = self.context.storage.get(key, _empty_summary())
+            changed = False
+            if result is not None:
+                entry = {
+                    "bytes": result["bytes"], "secrets": len(result["secrets"]), "endpoints": len(result["endpoints"]),
+                    "sinks": sum(s["count"] for s in result["dom"]["sinks"].values()),
+                    "libraries": result["libraries"], "source_map": reference,
+                }
+                if summary["scripts"].get(url) != entry and (url in summary["scripts"] or len(summary["scripts"]) < MAX_SCRIPTS_PER_HOST):
+                    summary["scripts"][url] = entry
+                    changed = True
+                endpoints = list(endpoints) + result["endpoints"]
+                secrets = list(secrets) + result["secrets"]
+                for name, sink in result["dom"]["sinks"].items():
+                    summary["sinks"].setdefault(name, {"count": 0, "scripts": []})
+                    if url not in summary["sinks"][name]["scripts"]:
+                        summary["sinks"][name]["count"] += sink["count"]
+                        summary["sinks"][name]["scripts"] = (summary["sinks"][name]["scripts"] + [url])[:20]
+                        summary["sinks"][name]["example"] = sink["examples"][0]
+                        changed = True
+                for name, count in result["dom"]["sources"].items():
+                    if summary["sources"].get(name, 0) < count:
+                        summary["sources"][name] = count
+                        changed = True
+                for listener in result["dom"]["message_listeners"]:
+                    item = {**listener, "url": url}
+                    if item not in summary["listeners"] and len(summary["listeners"]) < MAX_LISTENERS_PER_HOST:
+                        summary["listeners"].append(item)
+                        changed = True
+                for library in result["libraries"]:
+                    if summary["libraries"].get(library["name"]) != library["version"]:
+                        summary["libraries"][library["name"]] = library["version"]
+                        changed = True
+                for advisory in result["advisories"]:
+                    if advisory not in summary["advisories"]:
+                        summary["advisories"].append(advisory)
+                        changed = True
+            known = set(summary["endpoints"])
+            for endpoint in endpoints:
+                if endpoint not in known and len(summary["endpoints"]) < MAX_ENDPOINTS:
+                    summary["endpoints"].append(endpoint)
+                    known.add(endpoint)
+                    changed = True
+            seen = {s["fingerprint"] for s in summary["secrets"]}
+            for secret in secrets:
+                fingerprint = secret["fingerprint"]
+                if fingerprint not in seen and len(summary["secrets"]) < MAX_SECRETS_PER_HOST:
+                    summary["secrets"].append({**secret, "fingerprint": fingerprint, "url": url})
+                    seen.add(fingerprint)
+                    changed = True
+            for item in maps or []:
+                if all(m["url"] != item["url"] for m in summary["maps"]) and len(summary["maps"]) < MAX_MAPS_PER_HOST:
+                    summary["maps"].append(item)
+                    changed = True
+            if changed:
+                hosts = self.context.storage.get(HOSTS_KEY, [])
+                if host not in hosts:
+                    self.context.storage.batch({key: summary, HOSTS_KEY: sorted([*hosts, host])})
+                else:
+                    self.context.storage.set(key, summary)
+
+    # -- issues ---------------------------------------------------------------------
+
+    def _issues(self, url: str, result: Mapping[str, Any]) -> list[ScanIssue]:
+        issues = [
+            ScanIssue(
+                title=f"{secret['kind']} in client-side code",
+                severity=secret["severity"],
+                confidence=secret["confidence"],
+                detail=f"{secret['kind']} {secret['value']} appears in {url}. {secret['note']}".strip(),
+                remediation="Remove the credential from code sent to browsers and revoke it.",
+                evidence={"url": url, "snippet": secret["snippet"]},
+                fingerprint=f"thornhook:secret:{secret['fingerprint']}",
+            )
+            for secret in result["secrets"]
+            if secret["severity"] != "info"
+        ]
+        for advisory in result["advisories"]:
+            issues.append(ScanIssue(
+                title=f"{advisory['library']} {advisory['version']}: {advisory['id']}",
+                severity=advisory["severity"],
+                confidence="tentative",
+                detail=f"{advisory['summary']}. Detected from the version string in {url}; "
+                       f"fixed in {advisory['below']}. Whether it is exploitable depends on how the page uses it.",
+                remediation=f"Update {advisory['library']} to {advisory['below']} or later.",
+                evidence={"url": url},
+                fingerprint=f"thornhook:library:{advisory['library']}:{advisory['version']}:{advisory['id']}",
+            ))
+        unchecked = [item for item in result["dom"]["message_listeners"] if not item["checks_origin"]]
+        if unchecked:
+            issues.append(ScanIssue(
+                title="postMessage handler without an origin check",
+                severity="low",
+                confidence="tentative",
+                detail=f"{len(unchecked)} message listener(s) in {url} do not mention event.origin near the handler. "
+                       "Any window that can reference this page can send it messages.",
+                remediation="Compare event.origin with an allowlist before using event.data.",
+                evidence={"url": url, "snippet": unchecked[0]["snippet"]},
+                fingerprint=f"thornhook:postmessage:{url}",
+            ))
+        return issues
+
+    def _map_issues(self, url: str, summary: Mapping[str, Any]) -> list[ScanIssue]:
+        issues = []
+        if summary["has_contents"]:
+            issues.append(ScanIssue(
+                title="Source map exposes original source code",
+                severity="low",
+                confidence="certain",
+                detail=f"{url} includes the original source of {summary['sources']} file(s) "
+                       f"({summary['content_bytes']:,} characters), including comments and names the build removed.",
+                remediation="Do not deploy source maps with sourcesContent to production, or restrict access to them.",
+                evidence={"url": url, "sources": summary["sample_sources"][:10]},
+                fingerprint=f"thornhook:sourcemap:{url}",
+            ))
+        issues += self._issues(url, {"secrets": summary["secrets"], "advisories": [], "dom": {"message_listeners": []}})
+        return issues
+
+    # -- actions ------------------------------------------------------------------------
+
+    def hosts(self, _event: Mapping[str, Any]) -> dict[str, Any]:
+        out = []
+        for host in self.context.storage.get(HOSTS_KEY, []):
+            summary = self.context.storage.get(_key(host), _empty_summary())
+            out.append({
+                "host": host, "scripts": len(summary["scripts"]), "endpoints": len(summary["endpoints"]),
+                "secrets": len(summary["secrets"]), "advisories": len(summary["advisories"]),
+                "maps": len(summary["maps"]),
+                "unchecked_listeners": sum(1 for item in summary["listeners"] if not item["checks_origin"]),
+            })
+        return {"hosts": out}
+
+    def host(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        host = event.get("host")
+        if not isinstance(host, str) or host.lower() not in self.context.storage.get(HOSTS_KEY, []):
+            raise ScriptsError("no scripts captured for that host")
+        return {"host": host.lower(), **self.context.storage.get(_key(host.lower()), _empty_summary())}
+
+    def analyze_flow(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        flow_id = event.get("flow_id")
+        if not isinstance(flow_id, str) or not flow_id:
+            raise ScriptsError("select a captured response first")
+        try:
+            flow = self.context.flows.get(flow_id, in_scope_only=False)
+        except PluginApiError as exc:
+            raise ScriptsError(str(exc)) from exc
+        body = _decode_body(flow)
+        snapshot = {**flow, "response_body": body}
+        url = _url(flow)
+        kind = content_kind(snapshot)
+        if kind == "source_map":
+            summary = source_map(body)
+            if summary is None:
+                raise ScriptsError("this response is not a source map")
+            return {"url": url, "kind": kind, "source_map": summary}
+        texts = scripts_in(snapshot) if kind else [body]
+        result = analyze_text("\n;\n".join(texts), self.database)
+        result["source_map"] = source_map_reference("\n".join(texts), flow.get("response_headers") or [])
+        return {"url": url, "kind": kind or "text", "inline_scripts": len(texts) if kind == "html" else None, **result}
+
+    def open(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        import time
+
+        flow_id = event.get("flow_id")
+        if not isinstance(flow_id, str) or not flow_id:
+            raise ScriptsError("select a captured response first")
+        return {"ui": {"view": "main", "mode": "tab", "context": {
+            "module": "scripts", "flow_id": flow_id, "opened": time.time(),
+        }}}
+
+    def forget(self, _event: Mapping[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            hosts = self.context.storage.get(HOSTS_KEY, [])
+            self.context.storage.batch({HOSTS_KEY: []}, delete=[_key(host) for host in hosts])
+        return {"cleared": len(hosts)}
+
+
+def start(context: PluginContext) -> list[Any]:
+    scripts = Scripts(context)
+    context.scanner.register_passive(
+        "scripts-review",
+        "Thornhook script review",
+        scripts.passive,
+        description="Secrets, vulnerable libraries, exposed source maps and unchecked postMessage handlers in captured scripts.",
+    )
+    actions = context.actions
+    actions.register("scripts-open", "Review script in Thornhook", scripts.open, locations=("history", "flow", "response"))
+    actions.register("scripts-hosts", "Scripts: hosts", scripts.hosts, locations=("plugin",))
+    actions.register("scripts-host", "Scripts: host summary", scripts.host, locations=("plugin",))
+    actions.register("scripts-analyze-flow", "Scripts: analyze a response", scripts.analyze_flow, locations=("plugin",))
+    actions.register("scripts-forget", "Scripts: clear the summary", scripts.forget, locations=("plugin",))
+
+    def scripts_hosts() -> dict[str, Any]:
+        """List hosts whose scripts were reviewed, with counts of what was found."""
+        return scripts.hosts({})
+
+    def scripts_host(host: str) -> dict[str, Any]:
+        """Endpoints, secrets (masked), DOM sinks, postMessage listeners, libraries and source maps found in one host's scripts."""
+        return scripts.host({"host": host})
+
+    def scripts_analyze(flow_id: str) -> dict[str, Any]:
+        """Analyze one captured script, page or source map in full."""
+        return scripts.analyze_flow({"flow_id": flow_id})
+
+    context.mcp.register_tool("scripts_hosts", scripts_hosts, description="Hosts whose captured scripts were reviewed.", read_only=True)
+    context.mcp.register_tool("scripts_host", scripts_host, description="What one host's scripts reveal.", read_only=True)
+    context.mcp.register_tool("scripts_analyze", scripts_analyze, description="Analyze one captured script in full.", read_only=True)
+    return []
+
+
+SPEC = ModuleSpec(
+    id="scripts",
+    title="Script review",
+    summary="Endpoints, secrets, DOM sinks, vulnerable libraries and source maps in captured JavaScript.",
+    start=start,
+)

@@ -1,0 +1,200 @@
+"""Script review: analysis functions, the passive check and actions in the real host."""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import json
+import random
+import string
+import sys
+import time
+from typing import Any
+
+import pytest
+
+from conftest import ROOT
+
+PLUGIN_ID = "sevesiz.thornhook"
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(f"th_{name}", ROOT / "plugin" / "backend" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sa = _load("scripts_analysis")
+DATABASE = json.loads((ROOT / "plugin" / "resources" / "js_advisories.json").read_text(encoding="utf-8"))
+
+AWS = "AKIA" + "IOSFODNN7EXAMPLQ"
+GOOGLE = "AIza" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY"
+STRIPE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"
+SCRIPT = f"""
+/*! jQuery v1.12.4 | (c) jQuery Foundation | jquery.org/license */
+var config = {{ apiKey: "{GOOGLE}", aws: "{AWS}", stripe: '{STRIPE}' }};
+var client_secret = "Zq81mN0pX4yTk2Lw9Vb7";
+var password = "changeme_please";
+fetch("/api/v2/users/" + id); axios.post('/api/v2/orders', body);
+var cdn = "https://cdn.example.test/assets/app.css"; var logo = "/static/logo.png";
+el.innerHTML = location.hash.slice(1); document.write(x); eval(code);
+window.addEventListener("message", function (e) {{ render(e.data); }});
+window.addEventListener('message', function (e) {{ if (e.origin !== "https://a.test") return; go(e.data); }});
+//# sourceMappingURL=app.min.js.map
+"""
+
+
+# --- analysis ------------------------------------------------------------------
+
+def test_secrets_are_found_masked_and_classified() -> None:
+    found = {s["kind"]: s for s in sa.find_secrets(SCRIPT)}
+    assert {"AWS access key ID", "Google API key", "Stripe secret key"} <= set(found)
+    assert found["Stripe secret key"]["severity"] == "high"
+    assert found["Google API key"]["severity"] == "low"
+    assert STRIPE not in json.dumps(found)  # never echoed in full
+    assert found["Hard-coded client_secret"]["confidence"] == "tentative"
+    assert not any("password" in kind for kind in found)  # "changeme..." is a placeholder
+
+
+def test_endpoints_skip_assets() -> None:
+    endpoints = sa.find_endpoints(SCRIPT)
+    assert "/api/v2/users/" in endpoints and "/api/v2/orders" in endpoints
+    assert "/static/logo.png" not in endpoints
+    assert "https://cdn.example.test/assets/app.css" not in endpoints
+
+
+def test_sinks_sources_and_message_listeners() -> None:
+    dom = sa.find_sinks(SCRIPT)
+    assert {"innerHTML assignment", "document.write", "eval"} <= set(dom["sinks"])
+    assert dom["sources"]["location.hash"] == 1
+    assert [item["checks_origin"] for item in dom["message_listeners"]] == [False, True]
+
+
+def test_libraries_and_advisories() -> None:
+    libraries = sa.find_libraries(SCRIPT)
+    assert libraries == [{"name": "jquery", "version": "1.12.4"}]
+    ids = {a["id"] for a in sa.advisories(libraries, DATABASE)}
+    assert {"CVE-2015-9251", "CVE-2019-11358", "CVE-2020-11022", "CVE-2020-11023"} <= ids
+    assert "CVE-2012-6708" not in ids  # fixed in 1.9.0
+    assert sa.advisories([{"name": "jquery", "version": "3.7.1"}], DATABASE) == []
+    assert {a["id"] for a in sa.advisories([{"name": "bootstrap", "version": "4.1.0"}], DATABASE)} == {"CVE-2019-8331"}
+    assert sa.advisories([{"name": "bootstrap", "version": "3.4.1"}], DATABASE) == []
+
+
+def test_source_map_reference_and_summary() -> None:
+    assert sa.source_map_reference(SCRIPT) == "app.min.js.map"
+    assert sa.source_map_reference("x", [("SourceMap", "/m.map")]) == "/m.map"
+    mapped = json.dumps({
+        "version": 3, "mappings": "AAAA", "sources": ["webpack:///src/api.ts", "webpack:///node_modules/x/i.js"],
+        "sourcesContent": [f"// TODO remove\nconst key = '{STRIPE}';\nfetch('/internal/admin/reset');", "x"],
+    })
+    summary = sa.source_map(mapped)
+    assert summary["has_contents"] and summary["sources"] == 2
+    assert summary["sample_sources"] == ["webpack:///src/api.ts"]
+    assert summary["secrets"][0]["kind"] == "Stripe secret key"
+    assert "/internal/admin/reset" in summary["endpoints"]
+    assert sa.source_map('{"version": 3}') is None and sa.source_map("not json") is None
+
+
+def test_inline_scripts_in_pages() -> None:
+    page = {"response_headers": [["Content-Type", "text/html"]],
+            "response_body": f"<html><script>var k='{AWS}';</script><p>hi</p><script src=a.js></script></html>"}
+    assert sa.content_kind(page) == "html"
+    assert sa.scripts_in(page) == [f"var k='{AWS}';"]
+
+
+def test_a_large_bundle_is_fast() -> None:
+    rng = random.Random(7)
+    words = ["function", "var", "return", "this", "null", "e", "t", "n", "r", "o", "i"]
+    chunks = []
+    size = 0
+    while size < 1024 * 1024:
+        token = rng.choice(words) + "".join(rng.choices(string.ascii_letters, k=rng.randint(0, 6)))
+        piece = rng.choice([token + "(", '"' + token + '"', "/" + token + "/g", token + ".innerHTML=", "'/api/" + token + "'", ";"])
+        chunks.append(piece)
+        size += len(piece)
+    bundle = "".join(chunks)
+    started = time.perf_counter()
+    result = sa.analyze_text(bundle, DATABASE)
+    assert time.perf_counter() - started < 3.0
+    assert result["endpoints"]
+
+
+# --- the module in the real host ----------------------------------------------------
+
+def _passive(host) -> Any:
+    item = host.registry._items["passive_scanners"][f"{PLUGIN_ID}.scripts-review"]
+    return item.handler
+
+
+def test_passive_check_reports_and_keeps_a_summary(host) -> None:
+    host.enable(PLUGIN_ID)
+    check = _passive(host)
+    issues = check({
+        "url": "https://app.test/static/app.js", "scheme": "https", "host": "app.test", "port": 443,
+        "path": "/static/app.js", "response_headers": [["Content-Type", "application/javascript"]],
+        "response_body": SCRIPT,
+    })
+    titles = {issue.title for issue in issues}
+    assert "Stripe secret key in client-side code" in titles
+    assert "jquery 1.12.4: CVE-2020-11022" in titles
+    assert "postMessage handler without an origin check" in titles
+    assert all(STRIPE not in json.dumps(issue.evidence) + issue.detail for issue in issues)
+    # Not a script or page: ignored.
+    assert check({"host": "app.test", "path": "/a.png", "response_headers": [["Content-Type", "image/png"]], "response_body": "x"}) == []
+
+    check({
+        "url": "https://app.test/static/app.js.map", "host": "app.test", "path": "/static/app.js.map",
+        "response_headers": [["Content-Type", "application/json"]],
+        "response_body": json.dumps({"version": 3, "mappings": "A", "sources": ["src/a.ts"], "sourcesContent": ["fetch('/v1/secret-admin')"]}),
+    })
+    registry = host.registry
+
+    async def invoke(action: str, **payload: Any) -> Any:
+        return await registry.invoke_action(f"{PLUGIN_ID}.{action}", {"location": "plugin", **payload})
+
+    import asyncio
+
+    hosts = asyncio.run(invoke("scripts-hosts"))["hosts"]
+    assert hosts == [{"host": "app.test", "scripts": 1, "endpoints": hosts[0]["endpoints"], "secrets": hosts[0]["secrets"],
+                      "advisories": 4, "maps": 1, "unchecked_listeners": 1}]
+    detail = asyncio.run(invoke("scripts-host", host="app.test"))
+    assert "/api/v2/orders" in detail["endpoints"] and "/v1/secret-admin" in detail["endpoints"]
+    assert detail["libraries"] == {"jquery": "1.12.4"}
+    assert detail["scripts"]["https://app.test/static/app.js"]["source_map"] == "app.min.js.map"
+    assert STRIPE not in json.dumps(detail)
+    # Seeing the same script again changes nothing.
+    check({"url": "https://app.test/static/app.js", "host": "app.test", "path": "/static/app.js",
+           "response_headers": [["Content-Type", "application/javascript"]], "response_body": SCRIPT})
+    assert asyncio.run(invoke("scripts-host", host="app.test")) == detail
+    assert asyncio.run(invoke("scripts-forget"))["cleared"] == 1
+    assert asyncio.run(invoke("scripts-hosts"))["hosts"] == []
+
+
+@pytest.mark.asyncio
+async def test_analyze_flow_reads_the_whole_compressed_body(host) -> None:
+    from app.db.store import FlowRecord
+
+    padding = "/* " + "x" * (2 * 1024 * 1024) + " */\n"  # past the passive check's 1 MiB
+    body = (padding + SCRIPT).encode()
+    host.store.upsert(FlowRecord(
+        id="js-1", method="GET", scheme="https", host="app.test", port=443, path="/big.js",
+        started_at=1.0, status_code=200,
+        response_headers=[("Content-Type", "application/javascript"), ("Content-Encoding", "gzip")],
+        response_body=gzip.compress(body),
+    ))
+    host.enable(PLUGIN_ID)
+    result = await host.registry.invoke_action(f"{PLUGIN_ID}.scripts-analyze-flow", {"location": "plugin", "flow_id": "js-1"})
+    assert result["kind"] == "script" and result["bytes"] == len(body)
+    assert {s["kind"] for s in result["secrets"]} >= {"Stripe secret key"}
+    assert result["source_map"] == "app.min.js.map"
+    opened = await host.registry.invoke_action(f"{PLUGIN_ID}.scripts-open", {"location": "history", "flow_id": "js-1"})
+    assert opened["ui"]["context"]["module"] == "scripts"
+
+
+def test_mcp_tools_are_registered(host) -> None:
+    host.enable(PLUGIN_ID)
+    names = {tool["id"] for tool in host.registry.list()["mcp_tools"]}
+    assert {f"{PLUGIN_ID}.scripts_hosts", f"{PLUGIN_ID}.scripts_host", f"{PLUGIN_ID}.scripts_analyze"} <= names

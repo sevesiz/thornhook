@@ -1,0 +1,275 @@
+"""What a captured script gives away: secrets, endpoints, sinks, libraries.
+
+Pure functions over text, no I/O. Patterns use bounded quantifiers so a
+large minified bundle cannot make them backtrack for long.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections import Counter
+from typing import Any, Iterable, Mapping, Sequence
+
+SNIPPET = 48
+MAX_FINDINGS = 200
+MAX_ENDPOINTS = 3000
+_INLINE_SCRIPT = re.compile(r"<script\b[^>]{0,500}>(.{1,2000000}?)</script\s*>", re.I | re.S)
+_SOURCE_MAP_COMMENT = re.compile(r"[#@]\s?sourceMappingURL\s?=\s?([^\s'\"*]{1,2000})")
+
+# name, severity, confidence, pattern, note
+SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], str], ...] = (
+    ("Private key", "high", "firm",
+     re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"), ""),
+    ("AWS access key ID", "high", "firm", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+     "An access key ID alone is not a credential, but its secret is usually nearby."),
+    ("GitHub token", "high", "firm",
+     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b"), ""),
+    ("Stripe secret key", "high", "firm", re.compile(r"\b[rs]k_live_[0-9a-zA-Z]{20,99}\b"), ""),
+    ("Slack token", "high", "firm", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,100}\b"), ""),
+    ("Slack webhook", "medium", "firm",
+     re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]{6,12}/B[A-Z0-9]{6,12}/[A-Za-z0-9]{20,40}"), ""),
+    ("SendGrid API key", "high", "firm", re.compile(r"\bSG\.[\w-]{22}\.[\w-]{43}\b"), ""),
+    ("Google API key", "low", "firm", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+     "Often meant to be public (Maps, Firebase). Check which APIs and referrers it is restricted to."),
+    ("JSON Web Token", "info", "firm",
+     re.compile(r"\beyJ[A-Za-z0-9_-]{10,500}\.eyJ[A-Za-z0-9_-]{10,2000}\.[A-Za-z0-9_-]{10,500}"),
+     "A token embedded in a script is shared by everyone who loads it."),
+)
+_GENERIC_SECRET = re.compile(
+    r"""(?i)["']?\b(api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|password|passwd)\b["']?\s{0,3}[:=]\s{0,3}["']([^"'\s]{12,128})["']"""
+)
+_PLACEHOLDER = re.compile(r"(?i)^(?:x+|\*+|your|example|changeme|placeholder|undefined|null|true|false|test|sample|<|\$\{|\{\{|%s)")
+
+_ENDPOINT = re.compile(
+    r"""(?<![\w$\\])["'`]((?:https?:)?//[^\s"'`<>\\]{3,300}|/[A-Za-z0-9_\-.~%:@!$&()*+,;=/?#{}\[\]]{1,300})["'`]"""
+)
+_NOT_ENDPOINT = re.compile(r"^/(?:/|\*|\s)|[<>]|^/[^A-Za-z0-9_{]|^/$")
+_ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|css|map|mp4|webm|mp3)(?:[?#]|$)", re.I)
+
+SINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("innerHTML assignment", re.compile(r"\.innerHTML\s{0,3}\+?=(?!=)")),
+    ("outerHTML assignment", re.compile(r"\.outerHTML\s{0,3}\+?=(?!=)")),
+    ("insertAdjacentHTML", re.compile(r"\binsertAdjacentHTML\s{0,3}\(")),
+    ("document.write", re.compile(r"\bdocument\.write(?:ln)?\s{0,3}\(")),
+    ("eval", re.compile(r"(?<![\w$.])eval\s{0,3}\(")),
+    ("Function constructor", re.compile(r"\bnew\s{1,3}Function\s{0,3}\(")),
+    ("string timer", re.compile(r"\bset(?:Timeout|Interval)\s{0,3}\(\s{0,3}[\"'`]")),
+    ("dangerouslySetInnerHTML", re.compile(r"\bdangerouslySetInnerHTML\b")),
+    ("location assignment", re.compile(r"\b(?:window\.|document\.)?location(?:\.href)?\s{0,3}=(?!=)")),
+)
+SOURCES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("location.hash", re.compile(r"\blocation\.hash\b")),
+    ("location.search", re.compile(r"\blocation\.search\b")),
+    ("document.referrer", re.compile(r"\bdocument\.referrer\b")),
+    ("window.name", re.compile(r"\bwindow\.name\b")),
+    ("document.cookie", re.compile(r"\bdocument\.cookie\b")),
+)
+_MESSAGE_LISTENER = re.compile(r"""addEventListener\s{0,3}\(\s{0,3}["']message["']|\bonmessage\s{0,3}=(?!=)""")
+
+# name, patterns whose first group is the version
+LIBRARIES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    ("jquery", (re.compile(r"jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)"),
+                re.compile(r"""\bjquery\s{0,3}[:=]\s{0,3}["'](\d+\.\d+\.\d+)["']"""))),
+    ("jquery-ui", (re.compile(r"jQuery UI - v(\d+\.\d+\.\d+)"),)),
+    ("angularjs", (re.compile(r"AngularJS v(1\.\d+\.\d+)"),)),
+    ("bootstrap", (re.compile(r"Bootstrap v(\d+\.\d+\.\d+)"),)),
+    ("moment", (re.compile(r"//! version : (\d+\.\d+\.\d+)[\s\S]{0,200}?momentjs\.com"),
+                re.compile(r"""moment\.version\s{0,3}=\s{0,3}["'](\d+\.\d+\.\d+)["']"""))),
+    ("handlebars", (re.compile(r"[Hh]andlebars v(\d+\.\d+\.\d+)"),)),
+    ("dompurify", (re.compile(r"DOMPurify (\d+\.\d+\.\d+)"),)),
+    ("vue", (re.compile(r"Vue\.js v(\d+\.\d+\.\d+)"),)),
+)
+_LODASH_VERSION = re.compile(r"""\bVERSION\s{0,3}=\s{0,3}["'](4\.\d+\.\d+)["']""")
+
+
+def _snippet(text: str, start: int, end: int) -> str:
+    left = max(0, start - SNIPPET)
+    return re.sub(r"\s+", " ", text[left:end + SNIPPET])
+
+
+def mask(value: str) -> str:
+    if len(value) <= 12:
+        return value[:2] + "..." + value[-2:]
+    return value[:6] + "..." + value[-4:]
+
+
+def entropy(value: str) -> float:
+    counts = Counter(value)
+    return -sum(c / len(value) * math.log2(c / len(value)) for c in counts.values())
+
+
+def scripts_in(snapshot: Mapping[str, Any]) -> list[str]:
+    """The script text in a response: the body of a script, or inline scripts of a page."""
+    body = str(snapshot.get("response_body") or "")
+    if not body:
+        return []
+    kind = content_kind(snapshot)
+    if kind == "script":
+        return [body]
+    if kind == "html":
+        return [match.group(1) for match in _INLINE_SCRIPT.finditer(body) if match.group(1).strip()]
+    return []
+
+
+def content_kind(snapshot: Mapping[str, Any]) -> str | None:
+    content_type = next(
+        (str(v).lower() for k, v in snapshot.get("response_headers") or [] if str(k).lower() == "content-type"), ""
+    )
+    path = str(snapshot.get("path") or "").split("?", 1)[0].lower()
+    if path.endswith(".map"):
+        return "source_map"
+    if "javascript" in content_type or "ecmascript" in content_type or path.endswith((".js", ".mjs", ".cjs")):
+        return "script"
+    if "html" in content_type:
+        return "html"
+    return None
+
+
+def find_secrets(text: str) -> list[dict[str, Any]]:
+    """Credentials in the text. Values are masked everywhere, snippets included;
+    the fingerprint is a hash, so nothing returned holds a secret in full."""
+    found: list[tuple[dict[str, Any], int, int]] = []
+    raw: dict[str, None] = {}
+
+    def add(kind: str, severity: str, confidence: str, note: str, value: str, start: int, end: int) -> None:
+        raw.setdefault(value, None)
+        found.append(({
+            "kind": kind, "severity": severity, "confidence": confidence, "value": mask(value),
+            "fingerprint": hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()[:32], "note": note,
+        }, start, end))
+
+    for name, severity, confidence, pattern, note in SECRET_PATTERNS:
+        for match in pattern.finditer(text):
+            if match.group(0) not in raw and len(found) < MAX_FINDINGS:
+                add(name, severity, confidence, note, match.group(0), match.start(), match.end())
+    for match in _GENERIC_SECRET.finditer(text):
+        value = match.group(2)
+        if len(found) >= MAX_FINDINGS:
+            break
+        if value in raw or _PLACEHOLDER.match(value) or entropy(value) < 3.5:
+            continue
+        add(f"Hard-coded {match.group(1)}", "medium", "tentative",
+            "Matched by name and randomness; confirm it is a real credential.", value, match.start(), match.end())
+    # Longest first, so a value inside another is masked as part of the longer one.
+    values = sorted(raw, key=len, reverse=True)
+    for finding, start, end in found:
+        snippet = _snippet(text, start, end)
+        for value in values:
+            snippet = snippet.replace(value, mask(value))
+        finding["snippet"] = snippet
+    return [finding for finding, _, _ in found]
+
+
+def find_endpoints(text: str) -> list[str]:
+    found: dict[str, None] = {}
+    for match in _ENDPOINT.finditer(text):
+        value = match.group(1)
+        if _NOT_ENDPOINT.search(value) or _ASSET.search(value):
+            continue
+        if value.startswith("//") and "." not in value[2:].split("/", 1)[0]:
+            continue
+        found.setdefault(value, None)
+        if len(found) >= MAX_ENDPOINTS:
+            break
+    return list(found)
+
+
+def find_sinks(text: str) -> dict[str, Any]:
+    sinks = {}
+    for name, pattern in SINKS:
+        matches = list(pattern.finditer(text))
+        if matches:
+            sinks[name] = {"count": len(matches), "examples": [_snippet(text, m.start(), m.end()) for m in matches[:3]]}
+    sources = {name: len(pattern.findall(text)) for name, pattern in SOURCES}
+    listeners = []
+    starts = [match for match in _MESSAGE_LISTENER.finditer(text)]
+    for index, match in enumerate(starts):
+        # Look at the handler only: up to 600 characters, and not into the next listener.
+        stop = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+        handler = text[match.end():min(match.end() + 600, stop)]
+        listeners.append({
+            "checks_origin": bool(re.search(r"\borigin\b", handler)),
+            "snippet": _snippet(text, match.start(), match.end()),
+        })
+    return {
+        "sinks": sinks,
+        "sources": {name: count for name, count in sources.items() if count},
+        "message_listeners": listeners[:20],
+    }
+
+
+def find_libraries(text: str) -> list[dict[str, str]]:
+    found: dict[str, str] = {}
+    for name, patterns in LIBRARIES:
+        for pattern in patterns:
+            match = pattern.search(text)
+            if match:
+                found.setdefault(name, match.group(1))
+                break
+    if "lodash" in text.lower():
+        match = _LODASH_VERSION.search(text)
+        if match:
+            found.setdefault("lodash", match.group(1))
+    return [{"name": name, "version": version} for name, version in found.items()]
+
+
+def _version(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", value)[:3])
+
+
+def advisories(libraries: Iterable[Mapping[str, str]], database: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Known problems for the libraries found, from the bundled list."""
+    out = []
+    for library in libraries:
+        for entry in database.get(library["name"], []):
+            version = _version(library["version"])
+            low = _version(entry.get("from", "0.0.0"))
+            if low <= version < _version(entry["below"]):
+                out.append({**entry, "library": library["name"], "version": library["version"]})
+    return out
+
+
+def source_map_reference(text: str, headers: Sequence[Sequence[str]] = ()) -> str | None:
+    for name, value in headers:
+        if str(name).lower() in ("sourcemap", "x-sourcemap"):
+            return str(value)
+    tail = text[-4000:]
+    match = _SOURCE_MAP_COMMENT.search(tail)
+    return match.group(1) if match else None
+
+
+def source_map(text: str) -> dict[str, Any] | None:
+    """Summary of a captured source map, or None if this is not one."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("version") != 3 or "mappings" not in data:
+        return None
+    sources = [str(s) for s in data.get("sources") or []]
+    contents = [c for c in data.get("sourcesContent") or [] if isinstance(c, str)]
+    joined = "\n".join(contents)
+    return {
+        "sources": len(sources),
+        "sample_sources": [s for s in sources if "node_modules" not in s][:30],
+        "has_contents": bool(contents),
+        "content_bytes": len(joined),
+        "secrets": find_secrets(joined) if joined else [],
+        "endpoints": find_endpoints(joined)[:500] if joined else [],
+    }
+
+
+def analyze_text(text: str, database: Mapping[str, Any]) -> dict[str, Any]:
+    libraries = find_libraries(text)
+    return {
+        "bytes": len(text),
+        "secrets": find_secrets(text),
+        "endpoints": find_endpoints(text),
+        "dom": find_sinks(text),
+        "libraries": libraries,
+        "advisories": advisories(libraries, database),
+        "source_map": source_map_reference(text),
+    }

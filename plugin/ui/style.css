@@ -117,3 +117,29 @@ table.grid td {
   border-bottom: 1px solid var(--border, currentColor);
   text-align: left;
 }
+
+.column.narrow {
+  flex: 0 0 auto;
+  max-width: 40%;
+}
+
+tr.clickable {
+  cursor: pointer;
+}
+
+tr.clickable.active td {
+  font-weight: 600;
+}
+
+.endpoints {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+details {
+  margin: 8px 0;
+}
+
+.snippet {
+  overflow-wrap: anywhere;
+}
