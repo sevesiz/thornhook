@@ -17,7 +17,6 @@ resent: replaying a POST as another user can change data.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import re
 import threading
@@ -35,6 +34,7 @@ from .authz_compare import (
     validate_profile,
     verdict,
 )
+from .common_replay import replay_send as common_send, stored_request
 from .spec import ModuleSpec
 
 CONFIG_KEY = "authz.config"
@@ -43,7 +43,6 @@ MAX_RESULTS = 500
 MAX_PROFILES = 10
 QUEUE_SIZE = 200
 WORKERS = 2
-TIMEOUT = 30.0
 REPORT_CHECK = "authz-report"
 MARK = "thornhook.authz"
 
@@ -60,33 +59,8 @@ def _default_config() -> dict[str, Any]:
 
 
 async def replay_send(method: str, url: str, headers: list[list[str]], body: bytes, http_version: str) -> tuple[int | None, list[list[str]], bytes, str | None]:
-    """Send one request through the running proxy engine, as Lanius Replay does."""
-    from urllib.parse import urlsplit
-
-    from mitmproxy import connection, ctx, http
-    from mitmproxy.addons.clientplayback import ReplayHandler
-
-    parts = urlsplit(url)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    client = connection.Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", 0), timestamp_start=time.time())
-    flow = http.HTTPFlow(client, connection.Server(address=(parts.hostname or "", port)))
-    flow.request = http.Request.make(method, url, body, [(k.encode(), v.encode()) for k, v in headers])
-    flow.request.http_version = http_version or "HTTP/1.1"
-    flow.request.headers.pop("transfer-encoding", None)
-    if body:
-        flow.request.headers["content-length"] = str(len(body))
-    flow.is_replay = "request"
-    flow.metadata["lanius.source"] = "thornhook-authz"
-    flow.metadata[MARK] = True
-    await asyncio.wait_for(ReplayHandler(flow, ctx.options).replay(), timeout=TIMEOUT)
-    if flow.response is None:
-        return None, [], b"", flow.id
-    return (
-        flow.response.status_code,
-        [[k, v] for k, v in flow.response.headers.items(multi=True)],
-        flow.response.get_content(strict=False) or b"",
-        flow.id,
-    )
+    """Resend through the engine, marked so this module's own hook skips it."""
+    return await common_send(method, url, headers, body, http_version, source="thornhook-authz", marks={MARK: True})
 
 
 class Authz:
@@ -271,20 +245,7 @@ class Authz:
             flow = self.context.flows.get(flow_id, in_scope_only=False)
         except PluginApiError as exc:
             raise AuthzError(str(exc)) from exc
-        query = flow.get("query")
-        url = f"{flow.get('scheme') or 'http'}://{flow.get('host')}"
-        default = 443 if flow.get("scheme") == "https" else 80
-        if flow.get("port") not in (None, default):
-            url += f":{flow['port']}"
-        url += (flow.get("path") or "/") + (f"?{query}" if query else "")
-        return {
-            "flow_id": flow_id, "method": str(flow.get("method") or "GET").upper(), "url": url,
-            "headers": [[str(k), str(v)] for k, v in flow.get("request_headers") or []],
-            "body": base64.b64decode(flow.get("request_body_base64") or ""),
-            "http_version": flow.get("http_version") or "HTTP/1.1",
-            "status": int(flow.get("status_code") or 0),
-            "response": base64.b64decode(flow.get("response_body_base64") or ""),
-        }
+        return stored_request(flow, flow_id)
 
     def _check_method(self, item: Mapping[str, Any]) -> None:
         if item["method"] not in SAFE_METHODS and not self.config()["unsafe_methods"]:

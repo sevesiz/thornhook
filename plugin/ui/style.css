@@ -3,6 +3,11 @@ body {
   margin: 0;
 }
 
+/* display: flex on a class would otherwise win over the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
 header {
   display: flex;
   align-items: center;

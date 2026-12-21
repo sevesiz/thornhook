@@ -1,0 +1,66 @@
+"""Sending a request again through the running engine. Shared helper, not a module.
+
+Lanius Replay sends with mitmproxy's ReplayHandler, so the request passes
+every addon (the scope guard included) and is captured in history. The SDK
+has no request-sending facade yet, so modules that must resend with changed
+credentials do the same here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import time
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+TIMEOUT = 30.0
+
+
+async def replay_send(
+    method: str, url: str, headers: list[list[str]], body: bytes, http_version: str,
+    *, source: str, marks: Mapping[str, Any] = {},
+) -> tuple[int | None, list[list[str]], bytes, str | None]:
+    """Send one request; return (status, headers, body, flow id). Status None: no response."""
+    from mitmproxy import connection, ctx, http
+    from mitmproxy.addons.clientplayback import ReplayHandler
+
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    client = connection.Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", 0), timestamp_start=time.time())
+    flow = http.HTTPFlow(client, connection.Server(address=(parts.hostname or "", port)))
+    flow.request = http.Request.make(method, url, body, [(k.encode(), v.encode()) for k, v in headers])
+    flow.request.http_version = http_version or "HTTP/1.1"
+    flow.request.headers.pop("transfer-encoding", None)
+    if body:
+        flow.request.headers["content-length"] = str(len(body))
+    flow.is_replay = "request"
+    flow.metadata["lanius.source"] = source
+    flow.metadata.update(marks)
+    await asyncio.wait_for(ReplayHandler(flow, ctx.options).replay(), timeout=TIMEOUT)
+    if flow.response is None:
+        return None, [], b"", flow.id
+    return (
+        flow.response.status_code,
+        [[k, v] for k, v in flow.response.headers.items(multi=True)],
+        flow.response.get_content(strict=False) or b"",
+        flow.id,
+    )
+
+
+def stored_request(flow: Mapping[str, Any], flow_id: str) -> dict[str, Any]:
+    """A captured exchange (context.flows.get) as the parts needed to send it again."""
+    query = flow.get("query")
+    scheme = flow.get("scheme") or "http"
+    url = f"{scheme}://{flow.get('host')}"
+    if flow.get("port") not in (None, 443 if scheme == "https" else 80):
+        url += f":{flow['port']}"
+    url += (flow.get("path") or "/") + (f"?{query}" if query else "")
+    return {
+        "flow_id": flow_id, "method": str(flow.get("method") or "GET").upper(), "url": url,
+        "headers": [[str(k), str(v)] for k, v in flow.get("request_headers") or []],
+        "body": base64.b64decode(flow.get("request_body_base64") or ""),
+        "http_version": flow.get("http_version") or "HTTP/1.1",
+        "status": int(flow.get("status_code") or 0),
+        "response": base64.b64decode(flow.get("response_body_base64") or ""),
+    }

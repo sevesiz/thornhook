@@ -3,7 +3,8 @@
 Each module is a file directly under ``backend/`` exposing ``SPEC`` (a
 ``spec.ModuleSpec``), with its helpers beside it under the same prefix
 (``sequencer.py``, ``sequencer_analysis.py``, ...). Modules do not import
-each other, so one can later be lifted into a standalone package.
+each other, so one can later be lifted into a standalone package; code two
+modules need lives in a ``common_*.py`` helper that goes with either.
 
 Import rule for this package: write ``from .name import thing``, never
 ``from . import name``. Lanius imports the backend as
@@ -17,6 +18,7 @@ from __future__ import annotations
 from .authz import SPEC as AUTHZ
 from .scripts import SPEC as SCRIPTS
 from .sequencer import SPEC as SEQUENCER
+from .session import SPEC as SESSION
 from .spec import ModuleSpec
 
-MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SEQUENCER, SCRIPTS)
+MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SESSION, SEQUENCER, SCRIPTS)

@@ -1,0 +1,281 @@
+"""Session handling: rules, the jar, setters, expiry and automatic login."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+import json
+import logging
+import sys
+from typing import Any
+
+import pytest
+from lanius_sdk import Disposable
+
+from conftest import ROOT
+
+PLUGIN_ID = "sevesiz.thornhook"
+
+
+def _backend():
+    spec = importlib.util.spec_from_file_location(
+        "th_session_backend", ROOT / "plugin" / "backend" / "__init__.py",
+        submodule_search_locations=[str(ROOT / "plugin" / "backend")],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["th_session_backend"] = module
+    spec.loader.exec_module(module)
+    from th_session_backend import session, session_rules
+
+    return session, session_rules
+
+
+session_module, rules = _backend()
+
+RULE = {
+    "id": "app", "name": "App", "hosts": ["app.test"], "tools": ["replay", "fuzzer"],
+    "extract": [{"name": "csrf", "pattern": r'name="csrf" value="([^"]+)"'},
+                {"name": "token", "pattern": r'"access_token":\s*"([^"]+)"'}],
+    "set": [{"kind": "header", "name": "X-CSRF-Token", "value": "{{csrf}}"},
+            {"kind": "header", "name": "Authorization", "value": "Bearer {{token}}"},
+            {"kind": "form", "name": "csrf", "value": "{{csrf}}"},
+            {"kind": "json", "name": "csrf", "value": "{{csrf}}"},
+            {"kind": "query", "name": "csrf", "value": "{{csrf}}"}],
+    "expired": {"status": [401], "pattern": "(?i)session expired"},
+    "login": "login-flow",
+}
+
+
+# --- pure rules --------------------------------------------------------------------
+
+def test_rule_validation() -> None:
+    rule = rules.validate_rule(RULE)
+    assert rule["jar"] and rule["enabled"] and rule["expired"]["login_redirect"]
+    for bad in ({**RULE, "id": "Bad Id"}, {**RULE, "hosts": []}, {**RULE, "tools": ["scanner"]},
+                {**RULE, "extract": [{"name": "x", "pattern": "("}]},
+                {**RULE, "set": [{"kind": "header", "name": "X", "value": "a\r\nInjected: 1"}]},
+                {**RULE, "set": [{"kind": "cookie", "name": "x", "value": "y"}]}):
+        with pytest.raises(rules.RuleError):
+            rules.validate_rule(bad)
+
+
+def test_learning_cookies_and_values() -> None:
+    rule = rules.validate_rule(RULE)
+    state: dict[str, Any] = {}
+    changed = rules.learn(rule, state, [["Set-Cookie", "sid=abc; Path=/; HttpOnly"], ["Set-Cookie", "theme=dark"]],
+                          b'<input name="csrf" value="t0k3n">{"access_token": "eyJx"}')
+    assert state["jar"] == {"sid": "abc", "theme": "dark"}
+    assert state["values"] == {"csrf": "t0k3n", "token": "eyJx"}
+    assert set(changed) == {"cookie sid", "cookie theme", "value csrf", "value token"}
+    assert rules.learn(rule, state, [["Set-Cookie", "sid=abc; Path=/"]], b"") == []  # unchanged
+    rules.learn(rule, state, [["Set-Cookie", "theme=; Max-Age=0"], ["Set-Cookie", "sid=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT"]], b"")
+    assert state["jar"] == {}
+
+
+def test_applying_to_a_request() -> None:
+    rule = rules.validate_rule(RULE)
+    state = {"jar": {"sid": "new", "extra": "1"}, "values": {"csrf": "T", "token": "B"}}
+    url, headers, body, changed = rules.apply(
+        rule, state, "https://app.test/save?csrf=old&x=1",
+        [["Cookie", "sid=old; other=keep"], ["Content-Type", "application/x-www-form-urlencoded"], ["X-CSRF-Token", "old"]],
+        b"name=a&csrf=old",
+    )
+    assert url == "https://app.test/save?csrf=T&x=1"
+    assert ["Cookie", "sid=new; other=keep; extra=1"] in headers
+    assert ["X-CSRF-Token", "T"] in headers and ["Authorization", "Bearer B"] in headers
+    assert body == b"name=a&csrf=T"
+    _, _, json_body, _ = rules.apply(rule, state, "https://app.test/a", [["Content-Type", "application/json"]], b'{"csrf": "old", "n": 1}')
+    assert json.loads(json_body) == {"csrf": "T", "n": 1}
+    # Values not learned yet: those setters wait, nothing else changes.
+    _, headers, _, changed = rules.apply(rule, {"values": {}}, "https://app.test/a", [["Accept", "*/*"]], b"")
+    assert headers == [["Accept", "*/*"]] and changed == []
+
+
+def test_expiry() -> None:
+    rule = rules.validate_rule(RULE)
+    assert rules.expired(rule, 401, [], b"")
+    assert rules.expired(rule, 200, [], b"<p>Session expired</p>")
+    assert rules.expired(rule, 302, [["Location", "/login?next=/a"]], b"")
+    assert not rules.expired(rule, 302, [["Location", "/home"]], b"")
+    assert not rules.expired(rule, 200, [], b"ok")
+
+
+# --- the module with mitmproxy test flows --------------------------------------------
+
+class Storage(dict):
+    def get(self, key: str, default: Any = None, **_: Any) -> Any:
+        return super().get(key, default)
+
+    def set(self, key: str, value: Any, **_: Any) -> None:
+        self[key] = value
+
+
+class Context:
+    def __init__(self, flows: dict[str, Any]) -> None:
+        self.storage = Storage()
+        self.log = logging.getLogger("session-test")
+        self.created: list[asyncio.Task[Any]] = []
+        context = self
+
+        class Tasks:
+            def create(self, coroutine: Any) -> Any:
+                # Like the SDK: the caller gets a Disposable, not the task.
+                task = asyncio.get_running_loop().create_task(coroutine)
+                context.created.append(task)
+                return Disposable(task.cancel)
+
+        class Flows:
+            def get(self, flow_id: str, *, in_scope_only: bool = True) -> Any:
+                return flows[flow_id]
+
+        self.tasks = Tasks()
+        self.flows = Flows()
+
+
+LOGIN = {
+    "method": "POST", "scheme": "https", "host": "app.test", "port": 443, "path": "/login", "query": "",
+    "http_version": "HTTP/1.1", "status_code": 200,
+    "request_headers": [["Content-Type", "application/x-www-form-urlencoded"]],
+    "request_body_base64": base64.b64encode(b"user=alice&pass=x").decode(), "response_body_base64": "",
+}
+
+
+def _flow(path: str = "/save", *, tool: str | None = "replay", status: int = 200, body: bytes = b"ok", headers=()):
+    from mitmproxy.test import tflow, tutils
+
+    flow = tflow.tflow(req=tutils.treq(host="app.test", port=443, path=path.encode()), resp=True)
+    flow.request.scheme = "https"
+    flow.request.headers["Cookie"] = "sid=stale"
+    if tool:
+        flow.is_replay = "request"
+        flow.metadata["lanius.source"] = tool
+    flow.response.status_code = status
+    flow.response.content = body
+    for name, value in headers:
+        flow.response.headers.add(name, value)
+    return flow
+
+
+@pytest.mark.asyncio
+async def test_expired_session_logs_in_once_and_later_requests_use_it() -> None:
+    sent: list[tuple[str, str]] = []
+
+    async def send(method: str, url: str, headers: Any, body: bytes, version: str):
+        sent.append((method, url))
+        return 200, [["Set-Cookie", "sid=fresh; Path=/"]], b'<input name="csrf" value="c1">', "login-replay"
+
+    context = Context({"login-flow": LOGIN})
+    session = session_module.Session(context, send=send)
+    session.save({"rules": [RULE]})
+
+    # Two expired answers in a row: one login.
+    session.response(_flow(status=401))
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    assert sent == [("POST", "https://app.test/login")]
+    assert session.state["app"]["jar"]["sid"] == "fresh"
+
+    request = _flow()
+    session.request(request)
+    assert request.request.headers["Cookie"] == "sid=fresh"
+    assert request.request.headers["X-CSRF-Token"] == "c1"
+    # The browser's own traffic is not this rule's tool: left alone.
+    proxied = _flow(tool=None)
+    session.request(proxied)
+    assert proxied.request.headers["Cookie"] == "sid=stale"
+    # The authorization module's requests carry other users' credentials on purpose.
+    other_user = _flow()
+    other_user.metadata["thornhook.authz"] = True
+    session.request(other_user)
+    assert other_user.request.headers["Cookie"] == "sid=stale"
+
+    view = session.view({})
+    assert view["state"]["app"]["jar"]["sid"] == "fresh"  # short values are shown as they are
+    assert any("logging in again" in e["message"] for e in view["events"])
+
+
+@pytest.mark.asyncio
+async def test_a_later_expiry_logs_in_again_after_the_gap(monkeypatch) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: clock[0])
+    logins = []
+
+    async def send(*_args: Any):
+        logins.append(clock[0])
+        return 200, [["Set-Cookie", f"sid=s{len(logins)}"]], b"", f"login-{len(logins)}"
+
+    context = Context({"login-flow": LOGIN})
+    session = session_module.Session(context, send=send)
+    session.save({"rules": [RULE]})
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    clock[0] += 2  # inside the gap: no second login
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    clock[0] += session_module.LOGIN_GAP
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    assert logins == [1000.0, 1000.0 + 2 + session_module.LOGIN_GAP]
+    assert session.state["app"]["jar"]["sid"] == "s2"
+    assert not session.logging_in
+
+
+@pytest.mark.asyncio
+async def test_login_reports_what_it_changed_even_if_the_hook_learned_first() -> None:
+    context = Context({"login-flow": LOGIN})
+
+    async def send(*_args: Any):
+        reply = _flow(path="/login", tool="thornhook-session", headers=[("Set-Cookie", "sid=fresh")])
+        reply.metadata["thornhook.session"] = True
+        session.response(reply)  # the engine runs the hook before the reply comes back
+        return 200, [["Set-Cookie", "sid=fresh"]], b"", "login-1"
+
+    session = session_module.Session(context, send=send)
+    session.save({"rules": [RULE]})
+    assert (await session.login({"rule": "app"}))["learned"] == ["cookie sid"]
+    assert (await session.login({"rule": "app"}))["learned"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_login_does_not_block_the_next_one(monkeypatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: clock[0])
+    attempts = []
+
+    async def send(*_args: Any):
+        attempts.append(clock[0])
+        raise ConnectionError("refused")
+
+    context = Context({"login-flow": LOGIN})
+    session = session_module.Session(context, send=send)
+    session.save({"rules": [RULE]})
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    clock[0] += session_module.LOGIN_GAP + 1
+    session.response(_flow(status=401))
+    await asyncio.gather(*context.created)
+    assert len(attempts) == 2
+    assert any("login failed" in e["message"] for e in session.view({})["events"])
+
+
+@pytest.mark.asyncio
+async def test_form_body_is_rewritten_with_its_length() -> None:
+    context = Context({})
+    session = session_module.Session(context, send=None)
+    session.save({"rules": [{**RULE, "login": None}]})
+    session.state["app"] = {"jar": {}, "values": {"csrf": "a-much-longer-token"}}
+    flow = _flow()
+    flow.request.method = "POST"
+    flow.request.headers["Content-Type"] = "application/x-www-form-urlencoded"
+    flow.request.content = b"csrf=x&n=1"
+    session.request(flow)
+    assert flow.request.content == b"csrf=a-much-longer-token&n=1"
+    assert flow.request.headers["content-length"] == str(len(flow.request.content))
+
+
+def test_module_registers_in_the_real_host(host) -> None:
+    host.enable(PLUGIN_ID)
+    listed = host.registry.list()
+    assert f"{PLUGIN_ID}.session-use-login" in {a["id"] for a in listed["actions"]}
+    assert f"{PLUGIN_ID}.session_login" in {t["id"] for t in listed["mcp_tools"]}

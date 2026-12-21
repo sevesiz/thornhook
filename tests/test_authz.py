@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 import pytest
+from lanius_sdk import Disposable
 
 from conftest import ROOT
 
@@ -89,10 +90,11 @@ class Tasks:
     def __init__(self) -> None:
         self.created: list[asyncio.Task[Any]] = []
 
-    def create(self, coroutine: Any) -> asyncio.Task[Any]:
+    def create(self, coroutine: Any) -> Any:
+        # Like the SDK: the caller gets a Disposable, not the task.
         task = asyncio.get_running_loop().create_task(coroutine)
         self.created.append(task)
-        return task
+        return Disposable(task.cancel)
 
 
 class Flows:
