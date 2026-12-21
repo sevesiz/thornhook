@@ -41,11 +41,10 @@ from .checks_logic import (
     replace_header,
     split_payloads,
     takes_a_file,
-    with_cache_buster,
     with_path,
 )
 from .common_pace import Pacer, Throttled, shared_pacer
-from .common_replay import replay_send, stored_request
+from .common_replay import replay_send, stored_request, with_cache_buster
 from .spec import ModuleSpec
 
 READ_METHODS = ("GET", "HEAD")
@@ -55,7 +54,7 @@ MAX_RUNS = 50
 Response = tuple[Any, list[list[str]], bytes, Any]
 
 
-class ChecksError(ValueError):
+class ChecksError(PluginApiError):
     pass
 
 

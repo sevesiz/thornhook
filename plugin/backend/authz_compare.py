@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
+from lanius_sdk import PluginApiError
+
 from .common_text import COMPARE_LIMIT, similarity
 
 CREDENTIAL_HEADERS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token")
@@ -26,7 +28,7 @@ _PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
 
 
-class ProfileError(ValueError):
+class ProfileError(PluginApiError):
     pass
 
 

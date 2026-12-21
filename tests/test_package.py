@@ -84,3 +84,56 @@ def test_backend_never_uses_from_dot_import() -> None:
         if re.match(r"\s*from\s+\.+\s+import\b", line)
     ]
     assert offenders == []
+
+
+def test_errors_for_the_user_reach_the_user() -> None:
+    """The host shows the text of a PluginApiError only; the tab shows any
+    other exception as "Failed to fetch"."""
+    import re
+
+    other = [
+        f"{path.name}: {match.group(1)}"
+        for path in (build.PLUGIN / "backend").glob("*.py")
+        for match in re.finditer(r"(?m)^class (\w+Error)\((?!PluginApiError\))", path.read_text(encoding="utf-8"))
+    ]
+    assert other == []
+
+
+@pytest.mark.parametrize(("action", "payload", "message"), [
+    ("rules-save", {"text": "id: x"}, "rule 1 (x): type must be"),
+    ("rate", {"requests_per_second": 0}, "between 0.1 and 50"),
+    ("authz-save", {"running": True}, "list the hosts"),
+    ("authz-save", {"profiles": [{"id": "Bad Id", "name": "x"}]}, "profile id"),
+    ("session-save", {"rules": [{"id": "a", "hosts": []}]}, "at least one host"),
+    ("checks-start", {"flow_id": ""}, "select a captured request"),
+    ("sequencer-analyze", {"tokens": ["one"]}, "at least two"),
+    ("sequencer-collect", {"flow_id": "nope", "token_location": {"kind": "?"}}, "a location needs"),
+    ("scripts-host", {"host": "nowhere"}, "no scripts captured"),
+])
+def test_error_texts_over_http(served, action: str, payload: dict, message: str) -> None:
+    response = served.post(f"/api/plugin-actions/{PLUGIN_ID}.{action}/invoke", json={"context": {"location": "plugin", **payload}})
+    assert response.status_code in (400, 404) and message in response.json()["detail"]
+
+
+@pytest.fixture(scope="module")
+def served(tmp_path_factory):
+    """Lanius's own HTTP API with the plugin installed."""
+    import socket
+
+    from app.api.server import create_app
+    from app.config import Settings
+    from app.plugin_packages import PluginPackageManager
+    from fastapi.testclient import TestClient
+
+    def port() -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    data = tmp_path_factory.mktemp("served")
+    PluginPackageManager(data / "plugins").install(build.archive(build.manifest_with_integrity()))
+    settings = Settings(proxy_port=port(), api_port=port(), data_dir=data, db_path=data / "p.sqlite",
+                        confdir=data / "mitm", plugins_dir=data / "plugins")
+    with TestClient(create_app(settings), base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        assert client.post(f"/api/plugins/{PLUGIN_ID}/enable").status_code == 200
+        yield client

@@ -155,7 +155,7 @@ async def test_resending_checks_leave_unsafe_methods_alone() -> None:
 def test_paths_and_cache_keys() -> None:
     assert logic.with_path("https://a.test/admin?x=1", "/admin/") == "https://a.test/admin/?x=1"
     assert logic.with_path("https://a.test/admin", "//admin") == "https://a.test//admin"
-    assert logic.with_cache_buster("https://a.test/a?x=1", "k") == "https://a.test/a?x=1&thcb=k"
+    assert common_replay.with_cache_buster("https://a.test/a?x=1", "k") == "https://a.test/a?x=1&thcb=k"
     assert logic.bypass_paths("/") == []
     assert "/%61dmin" in logic.bypass_paths("/admin")
 

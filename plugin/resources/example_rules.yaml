@@ -1,0 +1,48 @@
+# Reads captured responses only. Sends nothing.
+id: debug-trace
+name: Error page shows a stack trace
+severity: low
+type: passive
+description: The page shows internals of the application that help an attacker.
+remediation: Turn off debug output in production.
+match:
+  - body: 'Traceback \(most recent call last\)'
+  - body: 'at [\w.$]{3,200}\([A-Z]\w{0,60}\.java:\d{1,6}\)'
+---
+# Asks for another path on the same host.
+id: exposed-git
+name: Git repository exposed
+severity: high
+confidence: firm
+type: request
+description: The .git folder is served, so the source code and its history can be downloaded.
+remediation: Block access to .git and do not deploy it.
+send:
+  - path: /.git/HEAD
+  - path: '{{dir}}/.git/HEAD'
+match:
+  status: 200
+  body: '^ref: refs/'
+---
+# Sends the same request with another header.
+id: method-override
+name: Method override header is honored
+severity: info
+type: request
+description: A front end that filters methods can be bypassed with this header.
+send:
+  - headers: {X-HTTP-Method-Override: THORNHOOK}
+match:
+  status: [405, 501]
+---
+# Puts a payload into every input.
+id: html-in-input
+name: Input is written into the page without escaping
+severity: medium
+type: input
+in: [query, form, path]
+payloads:
+  - '{{value}}th{{random}}<i>'
+match:
+  content_type: html
+  body: 'th{{random}}<i>'

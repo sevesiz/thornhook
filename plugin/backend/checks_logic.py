@@ -41,14 +41,6 @@ def replace_header(headers: Iterable[Sequence[str]], name: str, value: str) -> l
     return [[str(k), str(v)] for k, v in headers if str(k).lower() != name.lower()] + [[name, value]]
 
 
-def with_cache_buster(url: str, token: str) -> str:
-    """The URL under a cache key of its own, so a probe cannot end up in a
-    shared cache and be served to the site's real users."""
-    parts = urlsplit(url)
-    query = f"{parts.query}&" if parts.query else ""
-    return urlunsplit(parts._replace(query=f"{query}thcb={token}"))
-
-
 # --- CORS -----------------------------------------------------------------------------
 
 def cors_origins(host: str) -> list[tuple[str, str]]:

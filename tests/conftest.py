@@ -69,7 +69,9 @@ def host(tmp_path):
     packages = PluginPackageManager(tmp_path / "plugins")
     packages.install(build.archive(manifest))
     store = FlowStore(tmp_path / "project.sqlite")
-    manager = PluginManager(tmp_path / "plugins", store=store, addons=FakeAddons(), packages=packages)
+    manager = PluginManager(
+        tmp_path / "plugins", store=store, addons=FakeAddons(), packages=packages,
+        user_values_path=tmp_path / "plugin-values.json")
     manager.discover()
     manager.store = store
     yield manager

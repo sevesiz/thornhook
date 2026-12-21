@@ -22,6 +22,8 @@ import time
 from collections import Counter
 from typing import Any, Sequence
 
+from lanius_sdk import PluginApiError
+
 MAX_TOKENS = 20000
 MAX_TOKEN_LENGTH = 1024
 MAX_SAMPLE_CHARACTERS = 2_000_000  # bounds the bit matrix to a few tens of MB
@@ -42,7 +44,7 @@ ALPHABETS = {
 }
 
 
-class SampleError(ValueError):
+class SampleError(PluginApiError):
     pass
 
 

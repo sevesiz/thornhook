@@ -40,7 +40,7 @@ STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only,
 HOSTS_KEY = "scripts-hosts"
 
 
-class ScriptsError(ValueError):
+class ScriptsError(PluginApiError):
     pass
 
 

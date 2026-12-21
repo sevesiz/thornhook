@@ -233,6 +233,18 @@ async def test_report_check_raises_issues_for_access_that_is_not_refused() -> No
         authz.test_flow({"flow_id": "f2"})
 
 
+@pytest.mark.asyncio
+async def test_a_compressed_original_is_compared_decompressed() -> None:
+    import gzip
+
+    page = b"<h1>Account of alice</h1>"
+    stored = {**_stored(), "response_headers": [["Content-Encoding", "gzip"]],
+              "response_body_base64": base64.b64encode(gzip.compress(page)).decode()}
+    authz = authz_module.Authz(Context({"f1": stored}), FREE, send=server({"": (200, page)})[0])
+    (outcome,) = (await authz.test(authz._stored("f1")))["results"]
+    assert (outcome["verdict"], outcome["similarity"]) == ("bypassed", 1.0)
+
+
 def test_module_registers_in_the_real_host(host) -> None:
     host.enable(PLUGIN_ID)
     listed = host.registry.list()

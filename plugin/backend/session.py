@@ -31,7 +31,7 @@ LOGIN_GAP = 10.0  # at most one automatic login per rule in this many seconds
 MAX_RULES = 20
 
 
-class SessionError(ValueError):
+class SessionError(PluginApiError):
     pass
 
 

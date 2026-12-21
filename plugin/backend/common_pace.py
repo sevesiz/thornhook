@@ -27,7 +27,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping, TypeVar
 from weakref import WeakKeyDictionary
 
-from lanius_sdk import PluginContext, SettingDefinition
+from lanius_sdk import PluginApiError, PluginContext, SettingDefinition
 
 RATE_KEY = "max_requests_per_second"
 JITTER_KEY = "request_jitter_percent"
@@ -67,7 +67,7 @@ JITTER_SETTING = SettingDefinition(
 )
 
 
-class RateError(ValueError):
+class RateError(PluginApiError):
     pass
 
 

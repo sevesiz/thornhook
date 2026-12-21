@@ -11,8 +11,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from typing import Any, Mapping
-from urllib.parse import urlsplit
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 TIMEOUT = 30.0
 
@@ -38,6 +38,7 @@ async def replay_send(
     flow.request.path = target if target.startswith("/") else f"/{target}"
     flow.request.http_version = http_version or "HTTP/1.1"
     flow.request.headers.pop("transfer-encoding", None)
+    flow.request.raw_content = body  # as captured: setting .content would compress it once more
     if body:
         flow.request.headers["content-length"] = str(len(body))
     flow.is_replay = "request"
@@ -54,6 +55,27 @@ async def replay_send(
     )
 
 
+def with_cache_buster(url: str, token: str) -> str:
+    """The URL under a cache key of its own, so a probe cannot end up in a
+    shared cache and be served to the site's real users."""
+    parts = urlsplit(url)
+    query = f"{parts.query}&" if parts.query else ""
+    return urlunsplit(parts._replace(query=f"{query}thcb={token}"))
+
+
+def decompressed(raw: bytes, headers: Sequence[Sequence[str]]) -> bytes:
+    """A stored body without its Content-Encoding; as it is when that fails."""
+    encoding = next((str(v).strip().lower() for k, v in headers or [] if str(k).lower() == "content-encoding"), "")
+    if not encoding or encoding == "identity":
+        return raw
+    from mitmproxy.net import encoding as codecs
+
+    try:
+        return codecs.decode(raw, encoding) or b""
+    except (ValueError, TypeError):
+        return raw
+
+
 def stored_request(flow: Mapping[str, Any], flow_id: str) -> dict[str, Any]:
     """A captured exchange (context.flows.get) as the parts needed to send it again."""
     query = flow.get("query")
@@ -68,5 +90,6 @@ def stored_request(flow: Mapping[str, Any], flow_id: str) -> dict[str, Any]:
         "body": base64.b64decode(flow.get("request_body_base64") or ""),
         "http_version": flow.get("http_version") or "HTTP/1.1",
         "status": int(flow.get("status_code") or 0),
-        "response": base64.b64decode(flow.get("response_body_base64") or ""),
+        # Decompressed, like the answers it is compared with.
+        "response": decompressed(base64.b64decode(flow.get("response_body_base64") or ""), flow.get("response_headers") or []),
     }

@@ -31,6 +31,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from lanius_sdk import PluginApiError
+
 TOOLS = ("proxy", "replay", "fuzzer")
 SETTER_KINDS = ("header", "query", "form", "json")
 MAX_EXTRACTORS = 20
@@ -41,7 +43,7 @@ _HEADER = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
 _TEMPLATE = re.compile(r"\{\{([A-Za-z0-9_.-]{1,60})\}\}")
 
 
-class RuleError(ValueError):
+class RuleError(PluginApiError):
     pass
 
 

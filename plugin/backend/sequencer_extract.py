@@ -20,6 +20,8 @@ import re
 from html.parser import HTMLParser
 from typing import Any, Iterable, Mapping
 
+from lanius_sdk import PluginApiError
+
 KINDS = ("cookie", "header", "json", "form", "regex")
 MIN_TOKEN_LENGTH = 8
 # Cookies and headers are offered from a shorter length: a 6 digit session
@@ -39,7 +41,7 @@ _BORING_HEADERS = {
 _FORM_NAMES = re.compile(r"csrf|xsrf|token|nonce|state|authenticity", re.I)
 
 
-class LocationError(ValueError):
+class LocationError(PluginApiError):
     pass
 
 

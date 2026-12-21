@@ -31,7 +31,7 @@ MAX_LIVE_REQUESTS = 1000  # the host's per-job limit
 LIVE_CHECK = "sequencer-live"
 
 
-class SequencerError(ValueError):
+class SequencerError(PluginApiError):
     pass
 
 

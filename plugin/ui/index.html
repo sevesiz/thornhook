@@ -13,6 +13,7 @@
         <button type="button" data-panel="authz">Authorization</button>
         <button type="button" data-panel="session">Session</button>
         <button type="button" data-panel="checks">Checks</button>
+        <button type="button" data-panel="rules">Rules</button>
         <button type="button" data-panel="sequencer">Sequencer</button>
         <button type="button" data-panel="scripts">Scripts</button>
       </nav>
@@ -188,6 +189,28 @@
       </div>
     </section>
 
+    <section id="rules" class="panel" hidden>
+      <div class="columns">
+        <div class="column">
+          <h3>Rules</h3>
+          <p class="muted">Your own checks, written as YAML and separated by lines of ---. Shared by all your projects; copy the text to share them with others.</p>
+          <textarea id="ru-text" class="ui-input mono" rows="28" spellcheck="false" placeholder="Press Examples to start"></textarea>
+          <div class="row">
+            <button id="ru-save" type="button">Save rules</button>
+            <button id="ru-examples" type="button">Add examples</button>
+            <button id="ru-revert" type="button">Revert</button>
+          </div>
+          <p id="ru-error" class="ui-error snippet"></p>
+        </div>
+        <div class="column">
+          <h3>Saved</h3>
+          <p class="muted">Passive rules read every in-scope response as it is captured. The others send requests: they run when you press Try, or with "Thornhook: your rules" in a scan.</p>
+          <p id="ru-flow" class="mono muted snippet">Try needs a request: use "Try Thornhook rules" in HTTP history</p>
+          <div id="ru-list"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="scripts" class="panel" hidden>
       <div class="row">
         <button id="scr-refresh" type="button">Refresh</button>
@@ -210,6 +233,7 @@
     <script src="authz.js"></script>
     <script src="session.js"></script>
     <script src="checks.js"></script>
+    <script src="rules.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

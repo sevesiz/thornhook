@@ -51,7 +51,7 @@ MARK = "thornhook.authz"
 Sender = Callable[[str, str, list[list[str]], bytes, str], Awaitable[tuple[int | None, list[list[str]], bytes, str | None]]]
 
 
-class AuthzError(ValueError):
+class AuthzError(PluginApiError):
     pass
 
 
@@ -162,7 +162,7 @@ class Authz:
             return
         self.enqueue({
             "flow_id": flow.id, "method": request.method, "url": request.pretty_url, "headers": headers,
-            "body": request.get_content(strict=False) or b"", "http_version": request.http_version,
+            "body": request.raw_content or b"", "http_version": request.http_version,
             "status": flow.response.status_code, "response": flow.response.get_content(strict=False) or b"",
         })
 
