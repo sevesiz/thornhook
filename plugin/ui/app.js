@@ -52,6 +52,9 @@ async function readContext() {
   if (context.module === 'sequencer') {
     show('sequencer');
     window.ThornhookSequencer.select(context.flow_id);
+  } else if (context.module === 'checks') {
+    show('checks');
+    window.ThornhookChecks.select(context.flow_id);
   } else if (context.module === 'session') {
     show('session');
     window.ThornhookSession.pickLogin(context.login_flow);
@@ -70,6 +73,7 @@ document.getElementById('nav').addEventListener('click', (event) => {
   if (panel === 'scripts') window.ThornhookScripts.refresh();
   if (panel === 'authz') window.ThornhookAuthz.refresh();
   if (panel === 'session') window.ThornhookSession.refresh();
+  if (panel === 'checks') window.ThornhookChecks.refresh();
 });
 document.getElementById('refresh').addEventListener('click', refresh);
 show('overview');

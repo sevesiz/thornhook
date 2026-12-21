@@ -15,13 +15,13 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
+from .common_text import COMPARE_LIMIT, similarity
+
 CREDENTIAL_HEADERS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 ANONYMOUS = {"id": "anonymous", "name": "No credentials", "set": [], "remove": list(CREDENTIAL_HEADERS)}
 STATIC = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|txt)$", re.I)
 SIMILAR = 0.9
-COMPARE_LIMIT = 512 * 1024
-_TOKEN = re.compile(r"[A-Za-z0-9_]{2,40}")
 _PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
 
@@ -82,19 +82,6 @@ def should_test(method: str, host: str, path: str, headers: Iterable[Sequence[st
     if not has_credentials(headers):
         return "sent without credentials"
     return None
-
-
-def similarity(a: bytes, b: bytes) -> float:
-    """How alike two bodies are, 0 to 1: identical bytes, else shared words."""
-    if a == b:
-        return 1.0
-    if not a or not b:
-        return 0.0
-    left = set(_TOKEN.findall(a[:COMPARE_LIMIT].decode("utf-8", "replace")))
-    right = set(_TOKEN.findall(b[:COMPARE_LIMIT].decode("utf-8", "replace")))
-    if not left and not right:
-        return min(len(a), len(b)) / max(len(a), len(b))
-    return len(left & right) / len(left | right)
 
 
 def verdict(

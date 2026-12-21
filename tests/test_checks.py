@@ -1,0 +1,267 @@
+"""Extra scanner checks, against small stand-in servers."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import sys
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from conftest import ROOT
+
+PLUGIN_ID = "sevesiz.thornhook"
+
+
+def _backend():
+    spec = importlib.util.spec_from_file_location(
+        "th_checks_backend", ROOT / "plugin" / "backend" / "__init__.py",
+        submodule_search_locations=[str(ROOT / "plugin" / "backend")],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["th_checks_backend"] = module
+    spec.loader.exec_module(module)
+    from th_checks_backend import checks, checks_logic, common_replay
+
+    return checks, checks_logic, common_replay
+
+
+checks_module, logic, common_replay = _backend()
+FRONT = b"<h1>Welcome to the shop</h1> browse our products today"
+REFUSED = b"403 forbidden: administrators only"
+ADMIN = b"<h1>Admin</h1> users alice bob carol revenue 991234"
+
+
+def make(handler: Any, *, status: int = 200, method: str = "GET", path: str = "/admin/panel", headers: Any = ()):
+    """(checks, scan, requests seen) for a request answered by handler(path, headers)."""
+    seen: list[tuple[str, dict[str, str]]] = []
+    stored = {
+        "method": method, "scheme": "https", "host": "app.test", "port": 443, "path": path, "query": "",
+        "http_version": "HTTP/1.1", "status_code": status, "request_headers": [["Host", "app.test"], *headers],
+        "request_body_base64": "", "response_body_base64": base64.b64encode(REFUSED).decode(),
+    }
+
+    async def send(method: str, url: str, sent: list[list[str]], body: bytes, version: str):
+        target = url.split("app.test", 1)[1]
+        names = [k.lower() for k, _ in sent]
+        assert len(names) == len(set(names)), "a header was sent twice"
+        assert "thcb=" in target, "a probe could land in a shared cache"
+        seen.append((target.split("?")[0], {k.lower(): v for k, v in sent}))
+        answer = handler(target.split("?")[0], seen[-1][1])
+        return (*answer, "flow")
+
+    context = SimpleNamespace(flows=SimpleNamespace(get=lambda *_a, **_k: stored))
+    checks = checks_module.Checks(context, send=send, per_second=1e6)
+    return checks, SimpleNamespace(request={"flow_id": "f1"}), seen
+
+
+# --- CORS ---------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("trusts", "expected"), [
+    (lambda o: True, ["https://thornhook.example"]),
+    (lambda o: o == "null", ["null"]),
+    (lambda o: o.startswith("https://app.test"), ["https://app.test.thornhook.example"]),
+    (lambda o: o.endswith("app.test"), ["https://thornhookapp.test"]),
+    (lambda o: o == "https://app.test", None),
+])
+async def test_cors(trusts: Any, expected: list[str] | None) -> None:
+    def server(_path: str, headers: dict[str, str]):
+        ok = trusts(headers["origin"])
+        return 200, [["Access-Control-Allow-Origin", headers["origin"]], ["Access-Control-Allow-Credentials", "true"]] if ok else [], b""
+
+    checks, scan, _ = make(server, headers=[["Origin", "https://app.test"]])
+    issues = await checks.cors(scan)
+    assert (issues[0].evidence["origins"] if issues else None) == expected
+
+
+def test_cors_needs_credentials_to_matter() -> None:
+    assert not logic.cors_trusts("https://x", [["Access-Control-Allow-Origin", "https://x"]])
+    assert not logic.cors_trusts("https://x", [["Access-Control-Allow-Origin", "*"], ["Access-Control-Allow-Credentials", "true"]])
+
+
+# --- host override ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("control", "severity"), [("public, max-age=60", "high"), ("no-store", "medium"), ("private, max-age=60", "medium")])
+async def test_host_override(control: str, severity: str) -> None:
+    def server(_path: str, headers: dict[str, str]):
+        host = headers.get("x-forwarded-host", "app.test")
+        return 200, [["Cache-Control", control]], f'<link rel="canonical" href="https://{host}/">'.encode()
+
+    checks, scan, _ = make(server)
+    (issue,) = await checks.host_override(scan)
+    assert issue.severity == severity and issue.evidence["header"] == "X-Forwarded-Host"
+
+
+@pytest.mark.asyncio
+async def test_host_override_ignored_by_the_server() -> None:
+    checks, scan, seen = make(lambda *_: (200, [], FRONT))
+    assert await checks.host_override(scan) == []
+    assert len(seen) == len(logic.HOST_HEADERS)
+
+
+# --- 401/403 bypass -----------------------------------------------------------------------------
+
+def _guarded(opens: Any):
+    def server(path: str, headers: dict[str, str]):
+        if opens(path, headers):
+            return 200, [], ADMIN
+        if path == "/admin/panel":
+            return 403, [], REFUSED
+        return (200, [], FRONT) if path == "/" else (404, [], b"not found")
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("opens", "evidence"), [
+    (lambda p, h: h.get("x-original-url") == "/admin/panel" and p == "/", {"header": "X-Original-URL"}),
+    (lambda p, h: h.get("x-forwarded-for") == "127.0.0.1" and p == "/admin/panel", {"header": "X-Forwarded-For"}),
+    (lambda p, h: p == "/admin/panel..;/", {"path": "/admin/panel..;/"}),
+    (lambda p, h: p == "//admin/panel", {"path": "//admin/panel"}),
+])
+async def test_bypass_is_found(opens: Any, evidence: dict[str, str]) -> None:
+    checks, scan, _ = make(_guarded(opens), status=403)
+    (issue,) = await checks.access_bypass(scan)
+    assert evidence.items() <= issue.evidence.items()
+
+
+@pytest.mark.asyncio
+async def test_bypass_reports_nothing_without_a_real_opening() -> None:
+    # A single page app answers 200 with its shell for any unknown path.
+    def spa(path: str, _headers: dict[str, str]):
+        return (403, [], REFUSED) if path == "/admin/panel" else (200, [], FRONT)
+
+    checks, scan, seen = make(spa, status=403)
+    assert await checks.access_bypass(scan) == []
+    assert len(seen) <= 22  # the figure the tab shows
+    # The refusal page itself, sent with 200, is not an opening either.
+    checks, scan, _ = make(lambda p, h: (403, [], REFUSED) if p == "/admin/panel" and "x-real-ip" not in h else (200, [], REFUSED), status=403)
+    assert await checks.access_bypass(scan) == []
+    # Nothing to get around.
+    checks, scan, seen = make(lambda *_: (200, [], ADMIN), status=200)
+    assert await checks.access_bypass(scan) == [] and seen == []
+
+
+@pytest.mark.asyncio
+async def test_resending_checks_leave_unsafe_methods_alone() -> None:
+    checks, scan, seen = make(lambda *_: (200, [], ADMIN), status=403, method="DELETE")
+    assert [*await checks.cors(scan), *await checks.host_override(scan), *await checks.access_bypass(scan)] == []
+    assert seen == []
+
+
+def test_paths_and_cache_keys() -> None:
+    assert logic.with_path("https://a.test/admin?x=1", "/admin/") == "https://a.test/admin/?x=1"
+    assert logic.with_path("https://a.test/admin", "//admin") == "https://a.test//admin"
+    assert logic.with_cache_buster("https://a.test/a?x=1", "k") == "https://a.test/a?x=1&thcb=k"
+    assert logic.bypass_paths("/") == []
+    assert "/%61dmin" in logic.bypass_paths("/admin")
+
+
+@pytest.mark.asyncio
+async def test_the_path_leaves_exactly_as_written(monkeypatch) -> None:
+    from mitmproxy import ctx
+    from mitmproxy.addons import clientplayback
+
+    sent = []
+
+    class Handler:
+        def __init__(self, flow: Any, _options: Any) -> None:
+            sent.append((flow.request.path, flow.request.host))
+
+        async def replay(self) -> None:
+            pass
+
+    monkeypatch.setattr(clientplayback, "ReplayHandler", Handler)
+    monkeypatch.setattr(ctx, "options", None, raising=False)
+    urls = ["//admin?thcb=1", "/admin..;/?thcb=1", "/admin%09?a=%2e", "/a;b=1/c", "/%2e/x", "?q=1", ""]
+    for tail in urls:
+        await common_replay.replay_send("GET", f"https://app.test{tail}", [["Host", "app.test"]], b"", "HTTP/1.1", source="replay")
+    assert sent == [(p, "app.test") for p in [*urls[:5], "/?q=1", "/"]]
+
+
+# --- insertion point checks -------------------------------------------------------------------------
+
+def _point(kind: str, name: str, value: str, server: Any, before: str = ""):
+    sent: list[str] = []
+
+    async def send(payload: str) -> dict[str, Any]:
+        sent.append(payload)
+        headers, body = server(payload)
+        return {"response_headers": headers, "response_body": body}
+
+    return SimpleNamespace(request={"flow_id": "f1", "response_body": before}, send=send,
+                           insertion_point=SimpleNamespace(kind=kind, name=name, base_value=value)), sent
+
+
+@pytest.mark.asyncio
+async def test_traversal() -> None:
+    checks = checks_module.Checks(SimpleNamespace())
+    passwd = "root:x:0:0:root:/root:/bin/bash"
+    scan, _ = _point("query", "file", "a.txt", lambda p: ([], passwd if p.startswith("....//") else "no such file"))
+    (issue,) = await checks.traversal(scan)
+    assert issue.parameter == "file" and issue.evidence["file"] == "/etc/passwd"
+    # A page that shows the same text anyway (a tutorial) proves nothing.
+    scan, _ = _point("query", "page", "help", lambda p: ([], passwd), before=passwd)
+    assert await checks.traversal(scan) == []
+    scan, sent = _point("query", "q", "shoes", lambda p: ([], passwd))
+    assert await checks.traversal(scan) == [] and sent == []
+
+
+@pytest.mark.asyncio
+async def test_header_injection() -> None:
+    checks = checks_module.Checks(SimpleNamespace())
+
+    def splits_on_lf(payload: str):
+        lines = payload.split("\n") if "\r" not in payload else [payload]
+        return [["Location", lines[0]], *([lines[1].split(": ", 1)] if len(lines) > 1 else [])], ""
+
+    scan, _ = _point("query", "next", "/home", splits_on_lf)
+    (issue,) = await checks.header_injection(scan)
+    assert issue.parameter == "next" and "\\n" in issue.evidence["payload"]
+    scan, sent = _point("query", "next", "/home", lambda p: ([["Location", p.replace("\r", "").replace("\n", "")]], ""))
+    assert await checks.header_injection(scan) == [] and len(sent) == 3
+    scan, sent = _point("header", "User-Agent", "x", splits_on_lf)
+    assert await checks.header_injection(scan) == [] and sent == []
+
+
+# --- pacing, starting and registration -------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_requests_are_spaced_out_over_all_jobs() -> None:
+    import asyncio
+
+    pacer = checks_module.Pacer(50)
+    started = time.monotonic()
+    await asyncio.gather(*(pacer.wait() for _ in range(6)))
+    assert time.monotonic() - started >= 0.09
+
+
+@pytest.mark.asyncio
+async def test_starting_reports_progress_and_guards_unsafe_methods() -> None:
+    checks, scan, _ = make(lambda *_: (200, [], FRONT))
+
+    async def start(check_id: str, flow_id: str, **_: Any) -> dict[str, Any]:
+        if check_id == "check-traversal":
+            raise RuntimeError("request has no insertion points")
+        await checks.tracked(check_id, checks.cors)(scan)  # done before start() returns
+        return {"total": 1}
+
+    checks.context.scanner = SimpleNamespace(start=start)
+    runs = (await checks.begin({"flow_id": "f1", "checks": ["check-cors", "check-traversal"]}))["runs"]
+    assert {(r["check"], r["done"], r["error"]) for r in runs} == {
+        ("check-cors", 1, None), ("check-traversal", 0, "request has no insertion points")}
+    with pytest.raises(checks_module.ChecksError, match="at least one"):
+        await checks.begin({"flow_id": "f1", "checks": ["nope"]})
+    unsafe, _, _ = make(lambda *_: (200, [], FRONT), method="POST")
+    with pytest.raises(checks_module.ChecksError, match="can change data"):
+        await unsafe.begin({"flow_id": "f1", "checks": ["check-traversal"]})
+
+
+def test_checks_register_in_the_real_host(host) -> None:
+    host.enable(PLUGIN_ID)
+    listed = {c["id"] for c in host.registry.list()["active_scanners"]}
+    assert {f"{PLUGIN_ID}.{c[0]}" for c in checks_module.CATALOGUE} <= listed

@@ -12,6 +12,7 @@
         <button type="button" data-panel="overview">Overview</button>
         <button type="button" data-panel="authz">Authorization</button>
         <button type="button" data-panel="session">Session</button>
+        <button type="button" data-panel="checks">Checks</button>
         <button type="button" data-panel="sequencer">Sequencer</button>
         <button type="button" data-panel="scripts">Scripts</button>
       </nav>
@@ -162,6 +163,24 @@
       </div>
     </section>
 
+    <section id="checks" class="panel" hidden>
+      <div class="columns">
+        <div class="column">
+          <h3>Request</h3>
+          <p id="ch-request" class="mono muted snippet">none: use "Scan with Thornhook checks" in HTTP history</p>
+          <ul id="ch-list" class="candidates"></ul>
+          <label id="ch-unsafe-row" hidden><input id="ch-unsafe" type="checkbox"> This method can change data. Send it many times anyway.</label>
+          <div class="row"><button id="ch-start" type="button" disabled>Start scan</button></div>
+          <p id="ch-error" class="ui-error"></p>
+        </div>
+        <div class="column">
+          <h3>Scans</h3>
+          <p class="muted">Findings are recorded in the Issues tab, where a running job can also be stopped.</p>
+          <div id="ch-runs"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="scripts" class="panel" hidden>
       <div class="row">
         <button id="scr-refresh" type="button">Refresh</button>
@@ -183,6 +202,7 @@
     <script src="scripts.js"></script>
     <script src="authz.js"></script>
     <script src="session.js"></script>
+    <script src="checks.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

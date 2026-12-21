@@ -16,9 +16,10 @@ and ``from . import name`` then fails with "No module named
 from __future__ import annotations
 
 from .authz import SPEC as AUTHZ
+from .checks import SPEC as CHECKS
 from .scripts import SPEC as SCRIPTS
 from .sequencer import SPEC as SEQUENCER
 from .session import SPEC as SESSION
 from .spec import ModuleSpec
 
-MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SESSION, SEQUENCER, SCRIPTS)
+MODULES: tuple[ModuleSpec, ...] = (AUTHZ, SESSION, CHECKS, SEQUENCER, SCRIPTS)

@@ -30,6 +30,12 @@ async def replay_send(
     client = connection.Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", 0), timestamp_start=time.time())
     flow = http.HTTPFlow(client, connection.Server(address=(parts.hostname or "", port)))
     flow.request = http.Request.make(method, url, body, [(k.encode(), v.encode()) for k, v in headers])
+    # Request.make normalizes the URL; the path must go out exactly as given
+    # ("//admin", "/admin;/", "/admin?" are different requests on purpose).
+    after_host = url.split("://", 1)[-1]
+    cut = min((i for i in (after_host.find("/"), after_host.find("?")) if i >= 0), default=-1)
+    target = after_host[cut:].split("#", 1)[0] if cut >= 0 else "/"
+    flow.request.path = target if target.startswith("/") else f"/{target}"
     flow.request.http_version = http_version or "HTTP/1.1"
     flow.request.headers.pop("transfer-encoding", None)
     if body:
