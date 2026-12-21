@@ -1,0 +1,22 @@
+/* Layout only: colors and fonts come from the host theme (theme.get). */
+body {
+  margin: 0;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border, currentColor);
+}
+
+main {
+  padding: 12px;
+}
+
+#modules {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}

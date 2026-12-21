@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Thornhook</title>
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <header class="ui-toolbar">
+      <strong>Thornhook</strong>
+      <span id="version" class="muted"></span>
+      <span class="spacer"></span>
+      <button id="refresh" type="button">Refresh</button>
+    </header>
+    <main>
+      <p class="muted">Unofficial toolkit for Lanius. Modules are switched on and off in the plugin's settings.</p>
+      <ul id="modules"></ul>
+      <p id="error" class="ui-error"></p>
+    </main>
+    <script src="bridge.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

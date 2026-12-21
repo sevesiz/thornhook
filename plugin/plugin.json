@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "sevesiz.thornhook",
+  "name": "Thornhook",
+  "version": "0.1.0",
+  "description": "Unofficial testing toolkit for Lanius: authorization checks, session handling, token analysis, script analysis and more.",
+  "author": {
+    "name": "Sihyeon Park"
+  },
+  "compatibility": {
+    "lanius": ">=0.1,<1",
+    "sdk": ">=1.8,<2"
+  },
+  "backend": {
+    "runtime": "trusted",
+    "entrypoint": "backend/__init__.py"
+  },
+  "ui": {
+    "views": [
+      {
+        "id": "main",
+        "title": "Thornhook",
+        "entrypoint": "ui/index.html",
+        "placement": "tab"
+      }
+    ]
+  },
+  "permissions": [
+    "actions.invoke",
+    "settings.read"
+  ],
+  "integrity": {
+    "files": {
+      "backend/__init__.py": "db4652236e96dda1d1bc7cdcfb003f0dccf24965af01b36a90a0bead442e374e",
+      "backend/core.py": "364df7f64ef541d68da1e2ff84386ef5c52fcdc653c71aef34f051c287915135",
+      "backend/modules/__init__.py": "607e4cc245e4f95146adc1917a070b4fc32c31c6822f7465c40f3f9c187591a6",
+      "backend/spec.py": "e46978fa98b3be2a707b4b3c6ff7fc700f70d52bef0dc6e0785475966cb97b47",
+      "ui/app.js": "d898100b037035ed20d3f82224ac07d8db3120f0f958f3cfe98328445e947f5c",
+      "ui/bridge.js": "bbf5f13c22a6d9e3762fecb9d098b0acc4a6af21788608e9ad515e906b8ce668",
+      "ui/index.html": "b95b648fa725a10de05df522cf00b422502b29a672bbdefbdecb3212fdaa2ac3",
+      "ui/style.css": "71de348cea29afa9d2aa15691fd6ed029071162f70f76c56cefbeed682b45984"
+    }
+  }
+}
