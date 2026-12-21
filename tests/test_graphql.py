@@ -1,0 +1,228 @@
+"""GraphQL: schemas, written operations, and the endpoint check."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+import json
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from conftest import FREE, ROOT
+from graphql_server import SCHEMA, answer
+
+PLUGIN_ID = "sevesiz.thornhook"
+
+
+def _backend():
+    spec = importlib.util.spec_from_file_location(
+        "th_graphql_backend", ROOT / "plugin" / "backend" / "__init__.py",
+        submodule_search_locations=[str(ROOT / "plugin" / "backend")],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["th_graphql_backend"] = module
+    spec.loader.exec_module(module)
+    from th_graphql_backend import graphql, graphql_schema
+
+    return graphql, graphql_schema
+
+
+module, gs = _backend()
+COMPACT = gs.read({"data": {"__schema": SCHEMA}})
+
+
+# --- schemas and operations --------------------------------------------------------------------
+
+def test_requests_are_recognized() -> None:
+    def looks(body: str = "", *, path: str = "/api", query: str = "", method: str = "POST") -> bool:
+        return gs.is_graphql(method, path, query, body.encode())
+
+    assert looks('{"query": "{ me { id } }"}') and looks('{"query": "# hi\\n query A { a }"}') and looks('[{"query": "mutation { x }"}]')
+    assert looks(path="/v1/graphql") and looks(query="query=%7Bme%7D", method="GET") and looks('{"extensions": {"persistedQuery": {}}}')
+    assert not looks('{"query": "red shoes"}') and not looks("not json") and not looks(path="/graphqlish")
+
+
+def test_mutations_are_recognized_anywhere() -> None:
+    assert gs.changes_data("mutation { a }") and gs.changes_data("query A { a } mutation B { b }") and gs.changes_data("\n#x\n mutation($a:Int){b}")
+    assert not gs.changes_data('{ search(text: "mutation {") { id } } # mutation')
+    assert gs.changes_data('{ a(t: "\\"") } mutation { b }')  # an escaped quote does not hide what follows
+
+
+def test_reading_a_schema() -> None:
+    assert COMPACT["query"] == "Query" and COMPACT["mutation"] == "Mutation"
+    assert COMPACT["types"]["Query"]["fields"]["search"] == {"type": "[Hit!]!", "args": {"filter": {"type": "Filter!"}}}
+    assert "__Schema" not in COMPACT["types"] and COMPACT["types"]["Role"]["values"] == ["USER", "ADMIN"]
+    assert gs.read(SCHEMA) == COMPACT == gs.read({"__schema": SCHEMA})
+    for bad in (None, [], {"data": None}, {"types": []}, {"types": [{"name": "Q"}]}):
+        with pytest.raises(gs.SchemaError):
+            gs.read(bad)
+    assert module._unpack(module._pack(COMPACT)) == COMPACT
+
+
+def test_roots_point_out_notable_names() -> None:
+    found = {r["name"]: r for r in gs.roots(COMPACT)}
+    assert found["user"]["notable"] == ["role", "resetToken"] and found["user"]["signature"] == "user(id: ID!, active: Boolean): User"
+    assert found["setRole"]["kind"] == "mutation" and found["version"]["notable"] == []
+
+
+def test_written_operations() -> None:
+    made = gs.operation(COMPACT, "query", "user")
+    assert made["query"].startswith("query User($id: ID!, $active: Boolean) {\n  user(id: $id, active: $active) {\n    id\n")
+    assert "posts {" in made["query"] and "author" not in made["query"]  # does not go back to User
+    assert "avatar" not in made["query"]  # needs an argument
+    assert made["variables"] == {"id": "1"} and made["optional"] == ["active: Boolean"]
+    assert "posts" not in gs.operation(COMPACT, "query", "user", 1)["query"]
+    union = gs.operation(COMPACT, "query", "search")
+    assert "__typename" in union["query"] and "... on Post {" in union["query"] and union["variables"] == {"filter": {"text": "test"}}
+    assert gs.operation(COMPACT, "query", "version")["query"] == "query Version {\n  version\n}"
+    assert gs.operation(COMPACT, "mutation", "setRole")["variables"] == {"id": "1", "role": "USER"}
+    for text in (made["query"], union["query"]):
+        assert text.count("{") == text.count("}")
+    with pytest.raises(gs.SchemaError, match="no query named"):
+        gs.operation(COMPACT, "query", "nope")
+
+
+def test_self_referencing_input_types_end() -> None:
+    schema = {"query": "Q", "mutation": None, "types": {
+        "Q": {"kind": "OBJECT", "fields": {"find": {"type": "Int", "args": {"w": {"type": "Where!"}}}}},
+        "Where": {"kind": "INPUT_OBJECT", "inputs": {"and": {"type": "Where!"}}}}}
+    assert "and" in gs.operation(schema, "query", "find")["variables"]["w"]
+
+
+# --- the module, against the small server ------------------------------------------------------------
+
+class Storage(dict):
+    def get(self, key: str, default: Any = None, **_: Any) -> Any:
+        return super().get(key, default)
+
+    def batch(self, values: Any, *, delete: Any = ()) -> None:
+        self.update(values)
+
+
+def make(*, headers: Any = (("Cookie", "s=1"),), body: bytes = b'{"query": "{me}"}', path: str = "/graphql", **server: Any):
+    sent: list[tuple[str, str, dict[str, str], bytes]] = []
+    stored = {"method": "POST", "scheme": "https", "host": "a.test", "port": 443, "path": path, "status_code": 200,
+              "request_headers": [["Host", "a.test"], ["Content-Type", "application/json"], ["X-Csrf", "t"], *map(list, headers)],
+              "request_body_base64": base64.b64encode(body).decode(), "response_body_base64": ""}
+
+    async def send(method: str, url: str, sent_headers: Any, data: bytes, version: str) -> Any:
+        names = [h[0].lower() for h in sent_headers]
+        assert len(names) == len(set(names))
+        sent.append((method, url, dict(sent_headers), data))
+        status, text = answer(method, url, dict(sent_headers), data, **server)
+        return status, [], text, "f"
+
+    context = SimpleNamespace(storage=Storage(), flows=SimpleNamespace(get=lambda *_a, **_k: stored), log=SimpleNamespace(warning=lambda *_a, **_k: None),
+                              tasks=SimpleNamespace(create=lambda c: running.append(asyncio.ensure_future(c))))
+    running: list[Any] = []
+    graphql = module.Graphql(context, FREE, send=send)
+
+    async def job(**event: Any) -> dict[str, Any]:
+        await graphql.begin({"flow_id": "f", **event})
+        await asyncio.gather(*running)
+        return graphql.job
+
+    return graphql, sent, job
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("introspection", "how", "count"), [("on", "", 1), ("filtered", "with a line break after __schema", 2)])
+async def test_loading_a_schema(introspection: str, how: str, count: int) -> None:
+    graphql, sent, job = make(introspection=introspection)
+    result = await job(what="schema")
+    assert result["error"] is None and result["result"]["how"] == how and len(sent) == count
+    assert sent[0][2]["Cookie"] == "s=1" and sent[0][2]["X-Csrf"] == "t"
+    view = graphql.view({"endpoint": "https://a.test/graphql"})
+    assert len(view["roots"]) == 6 and view["endpoints"][0]["flow_id"] == "f"
+
+
+@pytest.mark.asyncio
+async def test_introspection_off_says_so_and_a_pasted_schema_works() -> None:
+    graphql, sent, job = make(introspection="off")
+    assert "introspection is not allowed" in (await job(what="schema"))["error"] and len(sent) == 3
+    with pytest.raises(module.GraphqlError, match="paste the JSON"):
+        graphql.load_text({"flow_id": "f", "text": "type Query {"})
+    assert len(graphql.load_text({"flow_id": "f", "text": json.dumps({"data": {"__schema": SCHEMA}})})["roots"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_sending_and_the_question_before_a_mutation() -> None:
+    graphql, sent, job = make()
+    made = gs.operation(COMPACT, "query", "user")
+    result = await job(what="send", query=made["query"], variables=json.dumps(made["variables"]))
+    assert '"resetToken": "t-991"' in result["result"]["text"]
+    sent.clear()
+    with pytest.raises(module.GraphqlError, match="can change data"):
+        await job(what="send", query="mutation { logout }")
+    with pytest.raises(module.GraphqlError, match="not valid JSON"):
+        await job(what="send", query="{ me }", variables="{")
+    assert sent == []
+    await job(what="send", query="mutation { logout }", confirmed=True)
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_check_on_an_open_endpoint() -> None:
+    graphql, sent, _ = make()
+    issues = await graphql.check(SimpleNamespace(request={"flow_id": "f"}))
+    assert {i.fingerprint.split(":")[2]: i.severity for i in issues} == {
+        "introspection": "low", "suggestions": "info", "aliases": "info", "batching": "info", "csrf": "medium"}
+    assert "a GET request, an HTML form, JSON sent as text/plain" in issues[-1].detail
+    # The only mutation sent is the empty one, and the cross-site tries carry no custom header.
+    assert all("mutation" not in str(s[1:]) or "__typename" in str(s[1:]) for s in sent) and len(sent) == 9
+    assert all("X-Csrf" not in s[2] and s[2]["Origin"] == "https://thornhook.example" for s in sent[-3:])
+
+
+@pytest.mark.asyncio
+async def test_check_on_a_careful_endpoint() -> None:
+    graphql, _, _ = make(strict=True, introspection="off", suggestions=False, aliases=20, batching=False)
+    assert await graphql.check(SimpleNamespace(request={"flow_id": "f"})) == []
+
+
+@pytest.mark.asyncio
+async def test_cross_site_needs_a_cookie_login() -> None:
+    graphql, _, _ = make(headers=[("Authorization", "Bearer x"), ("Cookie", "theme=dark")])
+    issues, notes = await graphql._look(graphql._template("f"))
+    assert not any("csrf" in i.fingerprint for i in issues) and "cookie alone" in notes[0]
+
+
+@pytest.mark.asyncio
+async def test_check_from_the_tab_sends_once_and_records_issues() -> None:
+    graphql, sent, job = make()
+    recorded: list[Any] = []
+
+    async def start(_check: str, flow_id: str, **_: Any) -> dict[str, Any]:
+        recorded.extend(await graphql.check(SimpleNamespace(request={"flow_id": flow_id})))
+        return {}
+
+    graphql.context.scanner = SimpleNamespace(start=start)
+    result = await job(what="check")
+    assert len(result["result"]["found"]) == len(recorded) == 5 and len(sent) == 9 and graphql.looked == {}
+
+
+@pytest.mark.asyncio
+async def test_other_requests_are_left_alone() -> None:
+    graphql, sent, job = make(path="/api/users", body=b'{"name": "x"}')
+    assert await graphql.check(SimpleNamespace(request={"flow_id": "f"})) == [] and sent == []
+    assert "does not look like GraphQL" in (await job(what="check"))["error"]
+
+
+@pytest.mark.asyncio
+async def test_storage_and_mcp_in_the_real_host(host) -> None:
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    host.store.upsert(FlowRecord(id="g", method="POST", scheme="https", host="a.test", port=443, path="/graphql", started_at=1.0, status_code=200,
+                                 request_headers=[("Host", "a.test")], request_body=b'{"query": "{me}"}'))
+
+    async def invoke(action: str, **payload: Any) -> Any:
+        return await host.registry.invoke_action(f"{PLUGIN_ID}.{action}", {"location": "plugin", **payload})
+
+    assert len((await invoke("graphql-import", flow_id="g", text=json.dumps({"__schema": SCHEMA})))["roots"]) == 6
+    made = await invoke("graphql-write", endpoint="https://a.test/graphql", kind="query", name="me")
+    assert "resetToken" in made["query"]
+    assert f"{PLUGIN_ID}.graphql_query" in {t["id"] for t in host.registry.list()["mcp_tools"]}

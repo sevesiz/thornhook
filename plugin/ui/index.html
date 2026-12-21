@@ -15,6 +15,7 @@
         <button type="button" data-panel="checks">Checks</button>
         <button type="button" data-panel="rules">Rules</button>
         <button type="button" data-panel="race">Race</button>
+        <button type="button" data-panel="graphql">GraphQL</button>
         <button type="button" data-panel="sequencer">Sequencer</button>
         <button type="button" data-panel="scripts">Scripts</button>
       </nav>
@@ -226,6 +227,42 @@
       <div id="ra-runs"></div>
     </section>
 
+    <section id="graphql" class="panel" hidden>
+      <div class="columns">
+        <div class="column">
+          <h3>Endpoint</h3>
+          <p id="gq-endpoint" class="mono muted snippet">none: use "Open in Thornhook GraphQL" in HTTP history</p>
+          <div class="row">
+            <button id="gq-load" type="button" disabled>Load schema</button>
+            <button id="gq-check" type="button" disabled>Check security</button>
+            <select id="gq-endpoints"></select>
+          </div>
+          <details>
+            <summary>Introspection is off? Paste a schema</summary>
+            <textarea id="gq-paste" class="ui-input mono" rows="4" spellcheck="false" placeholder='{"data": {"__schema": ...}}'></textarea>
+            <button id="gq-import" type="button" disabled>Load pasted schema</button>
+          </details>
+          <p id="gq-error" class="ui-error"></p>
+          <h3>Operations <span id="gq-count" class="muted"></span></h3>
+          <input id="gq-filter" class="ui-input" placeholder="Filter by name, argument or type">
+          <ul id="gq-roots" class="candidates"></ul>
+        </div>
+        <div class="column">
+          <h3>Operation</h3>
+          <textarea id="gq-query" class="ui-input mono" rows="16" spellcheck="false" placeholder="Pick one on the left, or write your own"></textarea>
+          <label class="field">Variables
+            <textarea id="gq-variables" class="ui-input mono" rows="4" spellcheck="false">{}</textarea></label>
+          <p id="gq-optional" class="mono muted snippet"></p>
+          <div class="row">
+            <button id="gq-send" type="button" disabled>Send</button>
+            <label>Depth <input id="gq-depth" class="pace-size" type="number" min="1" max="5" value="2"></label>
+          </div>
+          <h3>Result</h3>
+          <div id="gq-result"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="scripts" class="panel" hidden>
       <div class="row">
         <button id="scr-refresh" type="button">Refresh</button>
@@ -250,6 +287,7 @@
     <script src="checks.js"></script>
     <script src="rules.js"></script>
     <script src="race.js"></script>
+    <script src="graphql.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

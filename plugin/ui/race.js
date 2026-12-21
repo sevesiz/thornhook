@@ -36,7 +36,7 @@ function show(next) {
   $('ra-entries').replaceChildren(view.entries.length ? element('table', { className: 'grid' },
     element('thead', {}, element('tr', {}, ...['Copies', 'Request', ''].map((h) => element('th', { textContent: h })))),
     element('tbody', {}, ...view.entries.map((entry) => {
-      const copies = element('input', { type: 'number', min: 1, max: view.limit, value: entry.copies, className: 'pace' });
+      const copies = element('input', { type: 'number', min: 1, max: view.limit, value: entry.copies, className: 'pace-size' });
       copies.addEventListener('change', () => change(entry.flow_id, copies.valueAsNumber));
       const remove = element('button', { type: 'button', textContent: 'Remove' });
       remove.addEventListener('click', () => change(entry.flow_id, 0));

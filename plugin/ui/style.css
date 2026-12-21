@@ -167,6 +167,7 @@ label.field {
   display: block;
 }
 
-.pace {
+.pace,
+.pace-size {
   width: 5em;
 }

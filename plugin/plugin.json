@@ -40,9 +40,11 @@
       "backend/common_replay.py": "7f6192ba7b0b132c921b548dcd45829a1b99be831873a10b81cd645a35c818c3",
       "backend/common_text.py": "0dd567a4dd456b0a9ffcb539c4e7460700dfdd09a35640cdb999a2a5d4ab3390",
       "backend/core.py": "30faf5c9accaf2877c5b6edb73daf79098223fb865138f41fa7501104365c192",
+      "backend/graphql.py": "57cb3a72fa5a11098090e4b5a88d138aea4810b326f8b7b51045c89a8b024a89",
+      "backend/graphql_schema.py": "8ac5ace23713d0296149e68b6468283c2d8119ccc279f514f81d132c206666da",
       "backend/race.py": "e86700817039767e469015f8acccb53c6e12bb9f8fe552ee80b1c6480e291886",
       "backend/race_engine.py": "711fe6fe90d10c5696e1afb651fca8448d0ed3683a5a9a6cadb3ff9b59915dd1",
-      "backend/registry.py": "49cfe73e63228623ccefd4e40aaf3c4dd670d95ed675bc518654f3fb8f4fa776",
+      "backend/registry.py": "17c6a36ab039abbd8e8c2317cdfa76c390767fe8be3364d42a279dca421afd8b",
       "backend/rules.py": "a0e12340bea15f9f8cc4cd347e48d3bf91dc370a07c311b4f29a2c54c83d3b6c",
       "backend/rules_logic.py": "979f422bbf0e9bd1fe78b3bf756b8c3307ed86e8a2ac3676af61f773ced54c54",
       "backend/scripts.py": "5b8483c1bb84fc1874ba271b670727afc80bbeb2d992677ddb29eef9facfbb85",
@@ -55,17 +57,18 @@
       "backend/spec.py": "e46978fa98b3be2a707b4b3c6ff7fc700f70d52bef0dc6e0785475966cb97b47",
       "resources/example_rules.yaml": "5ba9a8493369971ac1281b91fc5b87878ed76fc25a720c544953fd6b3cdf4452",
       "resources/js_advisories.json": "d9c2fc0152ea7d75abfa02b128c59ef19b8d83f0e5b83f37944de0c4e3b5030c",
-      "ui/app.js": "289ba1432cbfa564fa0be92dd5da4905a46902927b058cbd7cfed2d634d371e6",
+      "ui/app.js": "55616ced755fdaebcb358dfe7675e46786b05d6777c2c5a9b3fee9f4048cb3e3",
       "ui/authz.js": "5451309166ab90ebd9a2c28069d51580c50ca3a57d6bd13112e70ef86f972718",
       "ui/bridge.js": "bbf5f13c22a6d9e3762fecb9d098b0acc4a6af21788608e9ad515e906b8ce668",
       "ui/checks.js": "f6b07532b3bdad8a9df066d09a2e17e6d2b6ab36a4fdeda7759702aa8e4bc478",
-      "ui/index.html": "e33dea6764de5fe66b21dafa3d678a463ad2f34768a746c3dd12c5636a2eb663",
-      "ui/race.js": "b6c897791bb8bae11b146b44f71fa0e21fb59679c0764df774713dddff2ea968",
+      "ui/graphql.js": "2b0dde7306e6990ff0ebbe8a56e92fe19e110f09c124a786c6dfdcdc4fc8ccdf",
+      "ui/index.html": "5d290bc7662d8e5a905f4bef809fd40fb025669218656866edf7c6fcc0e47080",
+      "ui/race.js": "3081551ae0bde60cba746aec254e7a32cecb393ea40164f26f4585f7e630e71c",
       "ui/rules.js": "5a508837a9f3097db22f0c7ae45c689025933aa838ae210361abfc444c1be0a9",
       "ui/scripts.js": "4fb96e31b79bf15a145752f19e1ad217a027ca5cdf3de0dfc2a125a7ae45f2da",
       "ui/sequencer.js": "4947a898a875e6aa18c6724c2a98383569ed8008f6d0d41c46c55dcf15ad7ca0",
       "ui/session.js": "5eeb17ca4706abba52809c0ad11bc2f457be2f613d60e7d4ddf640f37b2f6b51",
-      "ui/style.css": "81129d0bb8b963ba859946ce0521758595282e93836bbaba85ff13f92b1c6f4d"
+      "ui/style.css": "ce56645767fc900a197c6c3a4c6c9be59e3a1385432d1fbae57c2a60f4874986"
     }
   }
 }
