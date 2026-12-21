@@ -82,6 +82,32 @@ async def test_every_module_shares_one_rate() -> None:
 
 
 @pytest.mark.asyncio
+async def test_jitter_only_lengthens_gaps_and_spreads_them(monkeypatch) -> None:
+    clock = [0.0]
+
+    async def sleep(seconds: float) -> None:
+        clock[0] += max(seconds, 1e-6)
+
+    monkeypatch.setattr(pace, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(pace.asyncio, "sleep", sleep)
+    # 0.5 per second: the wait takes several short sleeps, the draw must not be repeated in each.
+    for rate in (10, 0.5):
+        pacer = pace.Pacer(lambda: rate, lambda: 50)
+        at = []
+        for _ in range(600):
+            await pacer.wait()
+            at.append(clock[0])
+        gaps = [(b - a) * rate for a, b in zip(at, at[1:])]
+        assert min(gaps) >= 0.999 and max(gaps) <= 1.501
+        assert 1.22 < sum(gaps) / len(gaps) < 1.28  # evenly drawn from 1 to 1.5
+        assert min(gaps) < 1.05 and max(gaps) > 1.45
+
+
+def test_jitter_values() -> None:
+    assert [pace.clamp_jitter(v) for v in (-5, math.nan, None, "9", 30, 999)] == [0, 0, 0, 0, 30, 200]
+
+
+@pytest.mark.asyncio
 async def test_a_changed_rate_reaches_requests_already_waiting(monkeypatch) -> None:
     monkeypatch.setattr(pace, "REREAD_SECONDS", 0.05)
     rate = [0.1]  # one every ten seconds
@@ -115,6 +141,12 @@ async def test_the_rate_is_a_project_setting_in_the_real_host(host) -> None:
     await invoke("rate", requests_per_second=0.5)
     assert (await invoke("status"))["requests_per_second"] == 0.5
     assert host.registry.get_setting(PLUGIN_ID, pace.RATE_KEY) == 0.5
+    assert (await invoke("status"))["jitter_percent"] == 50.0
+    assert await invoke("rate", jitter_percent=0) == {"jitter_percent": 0.0}
+    after = await invoke("status")
+    assert (after["jitter_percent"], after["requests_per_second"]) == (0.0, 0.5)
+    with pytest.raises(Exception, match="between 0 and 200"):
+        await invoke("rate", jitter_percent=-1)
     for bad in (0, 51, None):
         with pytest.raises(Exception, match="between 0.1 and 50"):
             await invoke("rate", requests_per_second=bad)

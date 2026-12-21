@@ -18,7 +18,9 @@
       </nav>
       <span class="spacer"></span>
       <label title="For everything Thornhook sends in this project, all modules together. Lanius Replay, Fuzzer and the browser are not counted.">Max requests/s
-        <input id="rate" type="number" min="0.1" max="50" step="0.1"></label>
+        <input id="rate" class="pace" data-key="requests_per_second" type="number" min="0.1" max="50" step="0.1"></label>
+      <label title="Lengthens each gap between requests by a random 0 to this many percent. It never shortens one, so the maximum still holds.">Jitter %
+        <input id="jitter" class="pace" data-key="jitter_percent" type="number" min="0" max="200" step="10"></label>
       <span id="rate-state" class="muted"></span>
       <span id="version" class="muted"></span>
     </header>

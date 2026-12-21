@@ -76,7 +76,7 @@ def test_only_enabled_modules_start(toolkit_types) -> None:
     toolkit = Toolkit(context, modules)
     assert toolkit.start() == [addon]
     assert started == ["one"]
-    assert set(context.settings.defined) == {"max_requests_per_second", "module_one", "module_two", "module_three"}
+    assert set(context.settings.defined) == {"max_requests_per_second", "request_jitter_percent", "module_one", "module_two", "module_three"}
     assert context.settings.defined["module_two"] is False
     status = toolkit.status({})
     assert [(m["id"], m["enabled"]) for m in status["modules"]] == [

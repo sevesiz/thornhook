@@ -31,6 +31,7 @@ async function refresh() {
     const status = await invoke('status');
     document.getElementById('version').textContent = `${status.version} (SDK ${status.sdk})`;
     document.getElementById('rate').value = status.requests_per_second;
+    document.getElementById('jitter').value = status.jitter_percent;
     list.replaceChildren(...status.modules.map(moduleItem));
   } catch (reason) {
     list.replaceChildren(Object.assign(document.createElement('li'), { className: 'ui-error', textContent: String(reason) }));
@@ -77,11 +78,11 @@ document.getElementById('nav').addEventListener('click', (event) => {
   if (panel === 'checks') window.ThornhookChecks.refresh();
 });
 document.getElementById('refresh').addEventListener('click', refresh);
-document.getElementById('rate').addEventListener('change', async (event) => {
+for (const input of document.querySelectorAll('.pace')) input.addEventListener('change', async () => {
   const state = document.getElementById('rate-state');
+  const key = input.dataset.key;
   try {
-    const saved = await invoke('rate', { requests_per_second: event.target.valueAsNumber });
-    event.target.value = saved.requests_per_second;
+    input.value = (await invoke('rate', { [key]: input.valueAsNumber }))[key];
     state.className = 'muted';
     state.textContent = 'saved';
   } catch (reason) {
