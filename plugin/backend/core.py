@@ -6,7 +6,7 @@ from typing import Any, Mapping, Sequence
 
 from lanius_sdk import PluginContext, SettingDefinition
 
-from .modules import MODULES
+from .registry import MODULES
 from .spec import ModuleSpec, setting_key
 
 VERSION = "0.1.0"

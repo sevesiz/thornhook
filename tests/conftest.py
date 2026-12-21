@@ -38,6 +38,7 @@ class FakeAddons:
 def host(tmp_path):
     """The real Lanius plugin host with Thornhook installed from its archive."""
     from app.addons.plugins import PluginManager
+    from app.db.store import FlowStore
     from app.plugin_packages import PluginPackageManager
 
     import build
@@ -45,9 +46,12 @@ def host(tmp_path):
     manifest = build.manifest_with_integrity()
     packages = PluginPackageManager(tmp_path / "plugins")
     packages.install(build.archive(manifest))
-    manager = PluginManager(tmp_path / "plugins", addons=FakeAddons(), packages=packages)
+    store = FlowStore(tmp_path / "project.sqlite")
+    manager = PluginManager(tmp_path / "plugins", store=store, addons=FakeAddons(), packages=packages)
     manager.discover()
+    manager.store = store
     yield manager
     plugin = manager.get(manifest["id"])
     if plugin is not None and plugin.loaded:
         manager.disable(manifest["id"])
+    store.close()

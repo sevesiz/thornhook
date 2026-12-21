@@ -1,0 +1,378 @@
+"""Randomness analysis of a sample of tokens (session IDs, CSRF tokens, ...).
+
+Pure functions, no I/O. Three views of the same sample:
+
+- character level: per position, how many symbols appear and how evenly
+  (Shannon entropy, chi-square uniformity against the token alphabet);
+- bit level: the tokens decoded to bits, and each bit position tested across
+  the sample in capture order (monobit and runs tests, NIST SP 800-22 style).
+  The number of positions that pass is the effective entropy estimate;
+- FIPS 140-2 on the concatenated bit stream, in 20,000 bit blocks.
+
+Plus plain patterns: duplicates, fixed positions, counters and timestamps.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import math
+import re
+import time
+from collections import Counter
+from typing import Any, Sequence
+
+MAX_TOKENS = 20000
+MAX_TOKEN_LENGTH = 1024
+MAX_SAMPLE_CHARACTERS = 2_000_000  # bounds the bit matrix to a few tens of MB
+FIPS_BLOCK_BITS = 20000
+
+_HEX = re.compile(r"^[0-9a-fA-F]+$")
+_DECIMAL = re.compile(r"^[0-9]+$")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_B64URL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_B64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+
+ALPHABETS = {
+    "hex": "0123456789abcdef",
+    "uuid": "0123456789abcdef",
+    "decimal": "0123456789",
+    "base64": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    "base64url": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+}
+
+
+class SampleError(ValueError):
+    pass
+
+
+# --- statistics helpers -----------------------------------------------------
+
+def _gamma_q(a: float, x: float) -> float:
+    """Regularized upper incomplete gamma Q(a, x)."""
+    if x <= 0:
+        return 1.0
+    if x < a + 1:
+        # Series for P(a, x).
+        term = total = 1.0 / a
+        n = a
+        for _ in range(1000):
+            n += 1
+            term *= x / n
+            total += term
+            if abs(term) < abs(total) * 1e-15:
+                break
+        return max(0.0, 1.0 - total * math.exp(-x + a * math.log(x) - math.lgamma(a)))
+    # Continued fraction for Q(a, x) (modified Lentz).
+    tiny = 1e-300
+    b = x + 1 - a
+    c = 1 / tiny
+    d = 1 / b
+    h = d
+    for i in range(1, 1000):
+        an = -i * (i - a)
+        b += 2
+        d = an * d + b
+        d = tiny if abs(d) < tiny else d
+        c = b + an / c
+        c = tiny if abs(c) < tiny else c
+        d = 1 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1) < 1e-15:
+            break
+    return min(1.0, math.exp(-x + a * math.log(x) - math.lgamma(a)) * h)
+
+
+def chi_square_p(observed: Sequence[int], expected: float) -> float:
+    """p-value that ``observed`` counts come from a uniform distribution."""
+    k = len(observed)
+    if k < 2 or expected <= 0:
+        return 1.0
+    statistic = sum((count - expected) ** 2 / expected for count in observed)
+    return _gamma_q((k - 1) / 2, statistic / 2)
+
+
+def monobit_p(bits: Sequence[int]) -> float:
+    n = len(bits)
+    if n == 0:
+        return 1.0
+    s = sum(1 if bit else -1 for bit in bits)
+    return math.erfc(abs(s) / math.sqrt(2 * n))
+
+
+def runs_p(bits: Sequence[int]) -> float:
+    n = len(bits)
+    if n < 2:
+        return 1.0
+    pi = sum(bits) / n
+    if abs(pi - 0.5) >= 2 / math.sqrt(n):
+        return 0.0  # the monobit precondition fails; runs are meaningless
+    runs = 1 + sum(1 for i in range(1, n) if bits[i] != bits[i - 1])
+    spread = 2 * math.sqrt(2 * n) * pi * (1 - pi)
+    return math.erfc(abs(runs - 2 * n * pi * (1 - pi)) / spread)
+
+
+def shannon_bits(counts: Counter[str] | Counter[int]) -> float:
+    total = sum(counts.values())
+    return -sum((c / total) * math.log2(c / total) for c in counts.values() if c)
+
+
+# --- decoding ---------------------------------------------------------------
+
+def detect_encoding(tokens: Sequence[str]) -> str:
+    if all(_UUID.match(t) for t in tokens):
+        return "uuid"
+    if all(_DECIMAL.match(t) for t in tokens):
+        return "decimal"
+    if all(_HEX.match(t) for t in tokens) and len({len(t) for t in tokens}) == 1:
+        return "hex"
+    seen = set("".join(tokens))
+    # Letters or digits alone are some other alphabet; decoding them as
+    # base64 would give biased bits and understate the entropy.
+    mixed = any(c.isupper() for c in seen) and any(c.islower() for c in seen) and any(c.isdigit() for c in seen)
+    for name, pattern in (("base64url", _B64URL), ("base64", _B64)):
+        if mixed and all(pattern.match(t) for t in tokens):
+            try:
+                lengths = {len(_b64decode(t, name)) for t in tokens}
+            except (binascii.Error, ValueError):
+                continue
+            if len(lengths) == 1:
+                return name
+    return "text"
+
+
+def _b64decode(token: str, encoding: str) -> bytes:
+    padded = token + "=" * (-len(token) % 4)
+    if encoding == "base64url":
+        return base64.urlsafe_b64decode(padded)
+    return base64.b64decode(padded, validate=True)
+
+
+def to_bits(tokens: Sequence[str], encoding: str) -> tuple[list[list[int]], str | None]:
+    """Each token as a list of bits, all the same width, or a reason why not."""
+    if encoding in {"hex", "uuid"}:
+        raw = [t.replace("-", "") for t in tokens]
+        width = len(raw[0]) * 4
+        return [[(int(t, 16) >> (width - 1 - i)) & 1 for i in range(width)] for t in raw], None
+    if encoding == "decimal":
+        values = [int(t) for t in tokens]
+        width = max(v.bit_length() for v in values) or 1
+        return [[(v >> (width - 1 - i)) & 1 for i in range(width)] for v in values], None
+    if encoding in {"base64", "base64url"}:
+        decoded = [_b64decode(t, encoding) for t in tokens]
+        return [[(byte >> (7 - i)) & 1 for byte in d for i in range(8)] for d in decoded], None
+    alphabet = sorted({ch for t in tokens for ch in t})
+    if len({len(t) for t in tokens}) != 1:
+        return [], "tokens differ in length and use no known encoding"
+    size = len(alphabet)
+    if size < 2 or size & (size - 1):
+        return [], f"the {size} symbols seen are not a power-of-two alphabet, so bits would be biased"
+    width = size.bit_length() - 1
+    index = {ch: i for i, ch in enumerate(alphabet)}
+    return [
+        [(index[ch] >> (width - 1 - i)) & 1 for ch in t for i in range(width)]
+        for t in tokens
+    ], None
+
+
+# --- the three views ----------------------------------------------------------
+
+def character_level(tokens: Sequence[str], encoding: str, significance: float) -> dict[str, Any]:
+    folded = [t.lower() for t in tokens] if encoding in {"hex", "uuid"} else list(tokens)
+    alphabet = ALPHABETS.get(encoding) or "".join(sorted({ch for t in folded for ch in t}))
+    width = min(len(t) for t in folded)
+    n = len(folded)
+    positions = []
+    for index in range(width):
+        counts = Counter(t[index] for t in folded)
+        k = len(alphabet) if len(counts) > 1 else 1
+        expected = n / k
+        if len(counts) == 1:
+            verdict = "fixed"
+            p = 0.0
+        elif expected < 5:
+            verdict = "insufficient sample"
+            p = None
+        else:
+            p = chi_square_p([counts.get(ch, 0) for ch in alphabet], expected)
+            verdict = "pass" if p >= significance else "fail"
+        positions.append({
+            "index": index,
+            "distinct": len(counts),
+            "entropy_bits": round(shannon_bits(counts), 3),
+            "max_bits": round(math.log2(len(alphabet)), 3) if len(alphabet) > 1 else 0.0,
+            "p_value": None if p is None else round(p, 6),
+            "verdict": verdict,
+        })
+    return {
+        "alphabet_size": len(alphabet),
+        "positions_compared": width,
+        "variable_length": len({len(t) for t in folded}) > 1,
+        "positions": positions,
+        "entropy_bits": round(sum(p["entropy_bits"] for p in positions), 1),
+        "max_entropy_bits": round(sum(p["max_bits"] for p in positions), 1),
+    }
+
+
+def bit_level(bit_tokens: Sequence[Sequence[int]], significance: float) -> dict[str, Any]:
+    n = len(bit_tokens)
+    width = len(bit_tokens[0])
+    positions = []
+    effective = 0
+    for index in range(width):
+        column = [bits[index] for bits in bit_tokens]
+        ones = sum(column)
+        if ones in (0, n):
+            verdict, mono, runs = "fixed", 0.0, 0.0
+        else:
+            mono = monobit_p(column)
+            runs = runs_p(column)
+            verdict = "pass" if mono >= significance and runs >= significance else "fail"
+        effective += verdict == "pass"
+        positions.append({
+            "index": index,
+            "ones_ratio": round(ones / n, 4),
+            "monobit_p": round(mono, 6),
+            "runs_p": round(runs, 6),
+            "verdict": verdict,
+        })
+    return {
+        "bits_per_token": width,
+        "effective_bits": effective,
+        "fixed_bits": sum(1 for p in positions if p["verdict"] == "fixed"),
+        "failed_bits": sum(1 for p in positions if p["verdict"] == "fail"),
+        "positions": positions,
+    }
+
+
+def fips_140_2(stream: Sequence[int]) -> dict[str, Any]:
+    blocks = len(stream) // FIPS_BLOCK_BITS
+    run_limits = {1: (2315, 2685), 2: (1114, 1386), 3: (527, 723), 4: (240, 384), 5: (103, 209), 6: (103, 209)}
+    passed = {"monobit": 0, "poker": 0, "runs": 0, "long_run": 0}
+    for b in range(blocks):
+        block = stream[b * FIPS_BLOCK_BITS:(b + 1) * FIPS_BLOCK_BITS]
+        ones = sum(block)
+        passed["monobit"] += 9725 < ones < 10275
+        nibbles = Counter(
+            (block[i] << 3) | (block[i + 1] << 2) | (block[i + 2] << 1) | block[i + 3]
+            for i in range(0, FIPS_BLOCK_BITS, 4)
+        )
+        poker = 16 / 5000 * sum(c * c for c in nibbles.values()) - 5000
+        passed["poker"] += 2.16 < poker < 46.17
+        runs: dict[tuple[int, int], int] = Counter()
+        longest = length = 1
+        for i in range(1, FIPS_BLOCK_BITS + 1):
+            if i < FIPS_BLOCK_BITS and block[i] == block[i - 1]:
+                length += 1
+                continue
+            runs[(block[i - 1], min(length, 6))] += 1
+            longest = max(longest, length)
+            length = 1
+        passed["runs"] += all(
+            low <= runs[(bit, size)] <= high
+            for size, (low, high) in run_limits.items() for bit in (0, 1)
+        )
+        passed["long_run"] += longest < 26
+    return {"blocks": blocks, "passed": passed}
+
+
+def patterns(tokens: Sequence[str], encoding: str) -> dict[str, Any]:
+    counts = Counter(tokens)
+    duplicates = sum(c - 1 for c in counts.values() if c > 1)
+    prefix = _common_prefix(tokens)
+    suffix = _common_prefix([t[::-1] for t in tokens])
+    found: list[str] = []
+    values: list[int] | None = None
+    if encoding == "decimal":
+        values = [int(t) for t in tokens]
+    elif encoding in {"hex"} and len(tokens[0]) <= 16:
+        values = [int(t, 16) for t in tokens]
+    if values and len(values) >= 3:
+        deltas = [b - a for a, b in zip(values, values[1:])]
+        increasing = sum(1 for d in deltas if d > 0)
+        small = sorted(abs(d) for d in deltas)[len(deltas) // 2] < 2 ** 20
+        if increasing >= 0.8 * len(deltas) and small:
+            found.append("values mostly increase in small steps: a counter or a clock")
+        now = time.time()
+        if all(abs(v - now) < 10 * 365 * 86400 for v in values) or all(
+            abs(v / 1000 - now) < 10 * 365 * 86400 for v in values
+        ):
+            found.append("values look like Unix timestamps")
+    if duplicates:
+        found.append(f"{duplicates} repeated token(s)")
+    return {
+        "duplicates": duplicates,
+        "common_prefix": prefix,
+        "common_suffix": suffix[::-1],
+        "findings": found,
+    }
+
+
+def _common_prefix(values: Sequence[str]) -> str:
+    if not values:
+        return ""
+    first = min(values)
+    last = max(values)
+    size = 0
+    while size < len(first) and first[size] == last[size]:
+        size += 1
+    return first[:size]
+
+
+def verdict(effective_bits: int | None, char_entropy: float, sample: int, findings: list[str]) -> dict[str, Any]:
+    estimate = effective_bits if effective_bits is not None else int(char_entropy)
+    if estimate < 32:
+        rating = "poor"
+    elif estimate < 64:
+        rating = "weak"
+    elif estimate < 96:
+        rating = "reasonable"
+    else:
+        rating = "good"
+    if any("counter" in f or "timestamp" in f or "repeated" in f for f in findings):
+        rating = "poor"
+    notes = []
+    if sample < 100:
+        notes.append("Fewer than 100 tokens: the tests have little power and the estimate is rough.")
+    elif sample < 1000:
+        notes.append("Under 1,000 tokens: weak patterns may go unnoticed. Collect thousands for a firm result.")
+    notes.append(
+        "The estimate counts bit positions that look random across this sample. It is an upper bound: "
+        "passing these tests does not prove a token is unpredictable."
+    )
+    return {"rating": rating, "estimated_bits": estimate, "notes": notes}
+
+
+def analyze(tokens: Sequence[str], significance: float = 0.01) -> dict[str, Any]:
+    cleaned = [t.strip() for t in tokens if isinstance(t, str) and t.strip()]
+    if len(cleaned) < 2:
+        raise SampleError("give at least two tokens")
+    if len(cleaned) > MAX_TOKENS:
+        raise SampleError(f"at most {MAX_TOKENS} tokens")
+    if any(len(t) > MAX_TOKEN_LENGTH for t in cleaned):
+        raise SampleError(f"tokens longer than {MAX_TOKEN_LENGTH} characters are not supported")
+    if sum(len(t) for t in cleaned) > MAX_SAMPLE_CHARACTERS:
+        raise SampleError(f"the sample is larger than {MAX_SAMPLE_CHARACTERS:,} characters in total")
+    if not 0 < significance < 0.5:
+        raise SampleError("significance must be between 0 and 0.5")
+    encoding = detect_encoding(cleaned)
+    lengths = Counter(len(t) for t in cleaned)
+    char = character_level(cleaned, encoding, significance)
+    bits, reason = to_bits(cleaned, encoding)
+    bit = bit_level(bits, significance) if bits else None
+    stream = [b for token in bits for b in token]
+    pattern = patterns(cleaned, encoding)
+    return {
+        "sample": len(cleaned),
+        "unique": len(set(cleaned)),
+        "encoding": encoding,
+        "significance": significance,
+        "lengths": {"min": min(lengths), "max": max(lengths), "most_common": lengths.most_common(1)[0][0]},
+        "character": char,
+        "bits": bit,
+        "bits_unavailable": reason,
+        "fips": fips_140_2(stream) if stream else None,
+        "patterns": pattern,
+        "verdict": verdict(bit["effective_bits"] if bit else None, char["entropy_bits"], len(cleaned), pattern["findings"]),
+    }

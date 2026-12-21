@@ -71,3 +71,16 @@ def test_a_signed_package_is_trusted_with_its_key(tmp_path) -> None:
     packages = PluginPackageManager(tmp_path / "plugins", trusted_keys_path=trusted)
     installed = packages.install(build.archive(manifest), allow_unsigned=False)
     assert installed["trust"] != "unsigned"
+
+
+def test_backend_never_uses_from_dot_import() -> None:
+    """See backend/registry.py: that form fails under the Lanius loader."""
+    import re
+
+    offenders = [
+        f"{path.name}:{number}"
+        for path in (build.PLUGIN / "backend").glob("*.py")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if re.match(r"\s*from\s+\.+\s+import\b", line)
+    ]
+    assert offenders == []

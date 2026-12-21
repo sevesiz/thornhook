@@ -8,16 +8,76 @@
   <body>
     <header class="ui-toolbar">
       <strong>Thornhook</strong>
-      <span id="version" class="muted"></span>
+      <nav id="nav">
+        <button type="button" data-panel="overview">Overview</button>
+        <button type="button" data-panel="sequencer">Sequencer</button>
+      </nav>
       <span class="spacer"></span>
-      <button id="refresh" type="button">Refresh</button>
+      <span id="version" class="muted"></span>
     </header>
-    <main>
-      <p class="muted">Unofficial toolkit for Lanius. Modules are switched on and off in the plugin's settings.</p>
+
+    <section id="overview" class="panel">
+      <p class="muted">Unofficial toolkit for Lanius. Modules are switched on and off in the plugin's settings; reload the plugin after a change.</p>
       <ul id="modules"></ul>
-      <p id="error" class="ui-error"></p>
-    </main>
+      <button id="refresh" type="button">Refresh</button>
+    </section>
+
+    <section id="sequencer" class="panel" hidden>
+      <div class="columns">
+        <div class="column">
+          <h3>Sample</h3>
+          <div class="ui-form-field">
+            <label>Request <span id="seq-request" class="mono muted">none: use "Send to Thornhook Sequencer" in HTTP history</span></label>
+          </div>
+          <div class="row">
+            <button id="seq-find" type="button" disabled>Find token locations</button>
+          </div>
+          <ul id="seq-candidates" class="candidates"></ul>
+          <div class="row">
+            <label>Kind
+              <select id="seq-kind">
+                <option value="cookie">Cookie</option>
+                <option value="header">Header</option>
+                <option value="json">JSON field</option>
+                <option value="form">Form field</option>
+                <option value="regex">Regex</option>
+              </select>
+            </label>
+            <label class="grow">Name, path or pattern <input id="seq-name" class="ui-input mono"></label>
+          </div>
+          <div class="row">
+            <label>History flows <input id="seq-max" type="number" min="1" max="20000" value="5000"></label>
+            <button id="seq-collect" type="button" disabled>Collect from history</button>
+          </div>
+          <div class="row">
+            <label>Requests <input id="seq-count" type="number" min="2" max="1000" value="200"></label>
+            <label>Parallel <input id="seq-conc" type="number" min="1" max="10" value="2"></label>
+            <label>Per second <input id="seq-rate" type="number" min="0.1" max="50" step="0.1" value="5"></label>
+            <button id="seq-live" type="button" disabled>Live capture</button>
+          </div>
+          <p id="seq-live-state" class="muted"></p>
+          <div class="field">
+            <div><label for="seq-tokens">Tokens, one per line</label><span id="seq-count-label" class="muted"></span></div>
+            <textarea id="seq-tokens" class="ui-input mono" rows="12" spellcheck="false"></textarea>
+          </div>
+          <div class="row">
+            <label>Significance
+              <select id="seq-alpha">
+                <option value="0.01">1%</option>
+                <option value="0.001">0.1%</option>
+                <option value="0.05">5%</option>
+              </select>
+            </label>
+            <button id="seq-analyze" type="button">Analyze</button>
+          </div>
+          <p id="seq-error" class="ui-error"></p>
+        </div>
+        <div class="column" id="seq-report"></div>
+      </div>
+    </section>
+
     <script src="bridge.js"></script>
+    <script src="sequencer.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

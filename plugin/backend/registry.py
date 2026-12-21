@@ -1,0 +1,20 @@
+"""The feature modules, in display order.
+
+Each module is a file directly under ``backend/`` exposing ``SPEC`` (a
+``spec.ModuleSpec``), with its helpers beside it under the same prefix
+(``sequencer.py``, ``sequencer_analysis.py``, ...). Modules do not import
+each other, so one can later be lifted into a standalone package.
+
+Import rule for this package: write ``from .name import thing``, never
+``from . import name``. Lanius imports the backend as
+``lanius_plugins.p_<hex>`` without registering ``lanius_plugins`` itself,
+and ``from . import name`` then fails with "No module named
+'lanius_plugins'" (the other form does not touch the parent).
+"""
+
+from __future__ import annotations
+
+from .sequencer import SPEC as SEQUENCER
+from .spec import ModuleSpec
+
+MODULES: tuple[ModuleSpec, ...] = (SEQUENCER,)

@@ -1,9 +1,15 @@
 (function () {
 'use strict';
-const { invoke, loadTheme } = window.Thornhook;
+const { invoke, loadTheme, request } = window.Thornhook;
 
 const list = document.getElementById('modules');
-const error = document.getElementById('error');
+
+function show(panel) {
+  for (const section of document.querySelectorAll('.panel')) section.hidden = section.id !== panel;
+  for (const button of document.querySelectorAll('#nav button')) {
+    button.classList.toggle('active', button.dataset.panel === panel);
+  }
+}
 
 function moduleItem(module) {
   const item = document.createElement('li');
@@ -25,18 +31,36 @@ async function refresh() {
     const status = await invoke('status');
     document.getElementById('version').textContent = `${status.version} (SDK ${status.sdk})`;
     list.replaceChildren(...status.modules.map(moduleItem));
-    if (status.modules.length === 0) {
-      const empty = document.createElement('li');
-      empty.className = 'muted';
-      empty.textContent = 'No modules yet.';
-      list.append(empty);
-    }
-    error.textContent = '';
   } catch (reason) {
-    error.textContent = String(reason);
+    list.replaceChildren(Object.assign(document.createElement('li'), { className: 'ui-error', textContent: String(reason) }));
   }
 }
 
+// An action that opens this tab passes a context, but a tab that is already
+// open is not told: read it again now and then. "opened" changes on every
+// open, so sending the same request twice still counts.
+let lastOpened = null;
+async function readContext() {
+  let context;
+  try {
+    context = await request('context.get');
+  } catch {
+    return;
+  }
+  if (!context || context.opened === undefined || context.opened === lastOpened) return;
+  lastOpened = context.opened;
+  if (context.module === 'sequencer') {
+    show('sequencer');
+    window.ThornhookSequencer.select(context.flow_id);
+  }
+}
+
+document.getElementById('nav').addEventListener('click', (event) => {
+  const panel = event.target?.dataset?.panel;
+  if (panel) show(panel);
+});
 document.getElementById('refresh').addEventListener('click', refresh);
-void loadTheme().then(refresh);
+show('overview');
+void loadTheme().then(refresh).then(readContext);
+setInterval(readContext, 1000);
 })();

@@ -11,12 +11,109 @@ header {
   border-bottom: 1px solid var(--border, currentColor);
 }
 
-main {
+nav {
+  display: flex;
+  gap: 4px;
+}
+
+nav button.active {
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.panel {
   padding: 12px;
 }
 
-#modules {
+#modules,
+.candidates {
   list-style: none;
   padding: 0;
-  margin: 0;
+  margin: 0 0 8px;
+}
+
+.columns {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.column {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin: 6px 0;
+}
+
+.row .grow {
+  flex: 1 1 200px;
+}
+
+.row input[type="number"] {
+  width: 6em;
+}
+
+/* Plain block, not the host's column-flex .ui-form-field. */
+.field {
+  margin: 6px 0;
+}
+
+textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+button.link {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.sample {
+  overflow-wrap: anywhere;
+}
+
+.cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-bottom: 12px;
+}
+
+.cell {
+  width: 10px;
+  height: 14px;
+  border: 1px solid var(--border, currentColor);
+}
+
+.cell.pass {
+  background: var(--ok, var(--accent, currentColor));
+}
+
+.cell.fail {
+  background: var(--danger, currentColor);
+}
+
+.cell.fixed {
+  background: transparent;
+}
+
+table.grid {
+  border-collapse: collapse;
+  margin-bottom: 12px;
+}
+
+table.grid th,
+table.grid td {
+  padding: 2px 8px;
+  border-bottom: 1px solid var(--border, currentColor);
+  text-align: left;
 }

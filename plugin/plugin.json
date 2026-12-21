@@ -32,13 +32,17 @@
   "integrity": {
     "files": {
       "backend/__init__.py": "db4652236e96dda1d1bc7cdcfb003f0dccf24965af01b36a90a0bead442e374e",
-      "backend/core.py": "364df7f64ef541d68da1e2ff84386ef5c52fcdc653c71aef34f051c287915135",
-      "backend/modules/__init__.py": "607e4cc245e4f95146adc1917a070b4fc32c31c6822f7465c40f3f9c187591a6",
+      "backend/core.py": "87c2b785edd15b63241f0f91ea1d58b0ef0a38112b7c1402d792678b0c261cd5",
+      "backend/registry.py": "0290f238e6743cdd829c6ca80b4069ef56f8aa1f137a3a52d2c268ad6f79eb88",
+      "backend/sequencer.py": "bd59e468b7c039e8873e6c9a939b1992e27bcc69eaca2a91cf91a77fd91f028a",
+      "backend/sequencer_analysis.py": "74c8d39889b8f552ca293d9be8eb8ae7f27fcfc3bc8ac033c0ba96b7278ffccb",
+      "backend/sequencer_extract.py": "7f92cbe2ffe14842686656de92ea4bc68defee0d6de38bc5638821d767cab96e",
       "backend/spec.py": "e46978fa98b3be2a707b4b3c6ff7fc700f70d52bef0dc6e0785475966cb97b47",
-      "ui/app.js": "d898100b037035ed20d3f82224ac07d8db3120f0f958f3cfe98328445e947f5c",
+      "ui/app.js": "473eb4c2fb53dc50db457d0c5c86cd485602fc6f81d05d45120f76763179b17a",
       "ui/bridge.js": "bbf5f13c22a6d9e3762fecb9d098b0acc4a6af21788608e9ad515e906b8ce668",
-      "ui/index.html": "b95b648fa725a10de05df522cf00b422502b29a672bbdefbdecb3212fdaa2ac3",
-      "ui/style.css": "71de348cea29afa9d2aa15691fd6ed029071162f70f76c56cefbeed682b45984"
+      "ui/index.html": "6ebdfa1c39eea4153a69993fb7714f2289d3c2cdb13b80695e927065862a45c5",
+      "ui/sequencer.js": "4947a898a875e6aa18c6724c2a98383569ed8008f6d0d41c46c55dcf15ad7ca0",
+      "ui/style.css": "b42ed276f9e957344b54a938f56e605c8f04489627d9ecc71cdcd30022e707f5"
     }
   }
 }
