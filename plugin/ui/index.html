@@ -10,6 +10,7 @@
       <strong>Thornhook</strong>
       <nav id="nav">
         <button type="button" data-panel="overview">Overview</button>
+        <button type="button" data-panel="authz">Authorization</button>
         <button type="button" data-panel="sequencer">Sequencer</button>
         <button type="button" data-panel="scripts">Scripts</button>
       </nav>
@@ -77,6 +78,62 @@
       </div>
     </section>
 
+    <section id="authz" class="panel" hidden>
+      <div class="columns">
+        <div class="column narrow">
+          <h3>Settings</h3>
+          <label class="field">Hosts to test (subdomains included), one per line
+            <textarea id="az-hosts" class="ui-input mono" rows="3" spellcheck="false"></textarea>
+          </label>
+          <label class="field">Response that means "refused" (regex, optional)
+            <input id="az-detector" class="ui-input mono" placeholder="(?i)please sign in|access denied">
+          </label>
+          <label><input id="az-anon" type="checkbox"> Also test without credentials</label><br>
+          <label><input id="az-unsafe" type="checkbox"> Resend POST, PUT, DELETE ... too (they can change data)</label>
+          <div class="row">
+            <button id="az-save" type="button">Save settings</button>
+            <button id="az-run" type="button">Start</button>
+          </div>
+          <p id="az-stats" class="muted"></p>
+          <h3>Profiles</h3>
+          <ul id="az-profiles" class="candidates"></ul>
+          <div class="field">
+            <div class="row">
+              <label>Id <input id="az-pid" class="mono" size="10" placeholder="user-b"></label>
+              <label class="grow">Name <input id="az-pname" class="ui-input" placeholder="User B (low privilege)"></label>
+            </div>
+            <label class="field">Headers to set, "Name: value" per line
+              <textarea id="az-pset" class="ui-input mono" rows="3" spellcheck="false" placeholder="Cookie: session=..."></textarea>
+            </label>
+            <label class="field">Headers to remove, one per line
+              <textarea id="az-premove" class="ui-input mono" rows="2" spellcheck="false" placeholder="Authorization"></textarea>
+            </label>
+            <div class="row">
+              <button id="az-padd" type="button">Save profile</button>
+              <button id="az-pnew" type="button">New</button>
+            </div>
+          </div>
+          <p id="az-error" class="ui-error"></p>
+        </div>
+        <div class="column">
+          <div class="row">
+            <h3>Results</h3>
+            <select id="az-filter">
+              <option value="">All</option>
+              <option value="bypassed">Bypassed</option>
+              <option value="unclear">Unclear</option>
+              <option value="enforced">Enforced</option>
+              <option value="error">Errors</option>
+            </select>
+            <button id="az-refresh" type="button">Refresh</button>
+            <button id="az-clear" type="button">Clear results</button>
+          </div>
+          <p class="muted">Bypassed: same status and at least 90% of the original response. Public pages match too, so check before reporting. Report tests the request again and records an Issue if access is still not refused.</p>
+          <div id="az-results"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="scripts" class="panel" hidden>
       <div class="row">
         <button id="scr-refresh" type="button">Refresh</button>
@@ -96,6 +153,7 @@
     <script src="bridge.js"></script>
     <script src="sequencer.js"></script>
     <script src="scripts.js"></script>
+    <script src="authz.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -143,3 +143,21 @@ details {
 .snippet {
   overflow-wrap: anywhere;
 }
+
+.verdict-bypassed {
+  color: var(--danger, currentColor);
+  font-weight: 600;
+}
+
+.verdict-enforced {
+  color: var(--ok, currentColor);
+}
+
+.verdict-unclear,
+.verdict-error {
+  color: var(--warn, currentColor);
+}
+
+label.field {
+  display: block;
+}
