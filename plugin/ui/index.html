@@ -22,6 +22,8 @@
       <label title="Lengthens each gap between requests by a random 0 to this many percent. It never shortens one, so the maximum still holds.">Jitter %
         <input id="jitter" class="pace" data-key="jitter_percent" type="number" min="0" max="200" step="10"></label>
       <span id="rate-state" class="muted"></span>
+      <span id="pause" class="ui-error" hidden><span id="pause-text"></span> <button id="pause-resume" type="button">Resume</button></span>
+      <span id="slowed" class="muted" title="After the server asked for less traffic. It rises again while answers are good." hidden></span>
       <span id="version" class="muted"></span>
     </header>
 

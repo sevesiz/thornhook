@@ -155,7 +155,7 @@ class Session:
 
     async def _automatic_login(self, rule_id: str) -> None:
         try:
-            await self.login({"rule": rule_id})
+            await self.login({"rule": rule_id, "wait": True})
         except SessionError:
             pass  # already recorded as an event
         finally:
@@ -173,12 +173,13 @@ class Session:
             raise SessionError(f"login request: {exc}") from exc
         # The response hook sees this reply too and may learn from it first, so
         # what the login changed is the difference from before it was sent.
-        await self.pacer.wait()
+        if not event.get("wait") and self.pacer.paused_for() > 15:  # an action must answer within 30 s
+            raise SessionError(f"sending is paused for another {self.pacer.paused_for():.0f} s: the server asked for less traffic")
         before = self._flat(rule["id"])
         try:
-            status, headers, body, flow_id = await self.send(
+            status, headers, body, flow_id = await self.pacer.send(lambda: self.send(
                 item["method"], item["url"], item["headers"], item["body"], item["http_version"]
-            )
+            ))
         except Exception as exc:
             self._event(rule["id"], f"login failed: {exc or type(exc).__name__}")
             raise SessionError(f"login failed: {exc}") from exc

@@ -90,6 +90,22 @@ for (const input of document.querySelectorAll('.pace')) input.addEventListener('
     state.textContent = String(reason.message ?? reason);
   }
 });
+function showPace(pace) {
+  document.getElementById('pause').hidden = !pace.paused_for;
+  document.getElementById('pause-text').textContent = `Paused ${Math.ceil(pace.paused_for)} s: ${pace.reason}`;
+  document.getElementById('slowed').hidden = Boolean(pace.paused_for) || pace.speed_percent === 100;
+  document.getElementById('slowed').textContent = `slowed to ${pace.speed_percent}%`;
+}
+async function readPace() {
+  if (document.hidden) return;
+  try {
+    showPace(await invoke('pace'));
+  } catch {
+    // The engine is restarting or the plugin reloading; the next poll tries again.
+  }
+}
+document.getElementById('pause-resume').addEventListener('click', async () => showPace(await invoke('pace-resume')));
+setInterval(readPace, 2000);
 show('overview');
 void loadTheme().then(refresh).then(readContext);
 setInterval(readContext, 1000);

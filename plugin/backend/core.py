@@ -6,7 +6,7 @@ from typing import Any, Mapping, Sequence
 
 from lanius_sdk import PluginContext, SettingDefinition
 
-from .common_pace import JITTER_KEY, JITTER_SETTING, RATE_KEY, RATE_SETTING, clamp, clamp_jitter, set_jitter, set_rate
+from .common_pace import JITTER_KEY, JITTER_SETTING, RATE_KEY, RATE_SETTING, clamp, clamp_jitter, set_jitter, set_rate, shared_pacer
 from .registry import MODULES
 from .spec import ModuleSpec, setting_key
 
@@ -47,6 +47,8 @@ class Toolkit:
             self.status,
             locations=("plugin",),
         )
+        self.context.actions.register("pace", "Thornhook pause state", lambda _event: shared_pacer(self.context).state(), locations=("plugin",))
+        self.context.actions.register("pace-resume", "End Thornhook's pause", lambda _event: shared_pacer(self.context).resume(), locations=("plugin",))
         self.context.actions.register("rate", "Thornhook request rate", self.set_rate, locations=("plugin",))
         self.context.log.info("Thornhook %s started: %s", VERSION, ", ".join(self.started) or "no modules")
         return addons

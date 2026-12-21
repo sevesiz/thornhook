@@ -44,7 +44,7 @@ from .checks_logic import (
     with_cache_buster,
     with_path,
 )
-from .common_pace import Pacer, shared_pacer
+from .common_pace import Pacer, Throttled, shared_pacer
 from .common_replay import replay_send, stored_request
 from .spec import ModuleSpec
 
@@ -79,11 +79,10 @@ class Checks:
         return item if item["method"] in READ_METHODS else None
 
     async def _probe(self, item: Mapping[str, Any], *, url: str | None = None, headers: list[list[str]] | None = None) -> Response:
-        await self.pacer.wait()
-        return await self.send(
+        return await self.pacer.send(lambda: self.send(
             item["method"], with_cache_buster(url or item["url"], secrets.token_hex(4)),
             headers if headers is not None else item["headers"], item["body"], item["http_version"],
-        )
+        ))
 
     def tracked(self, check_id: str, handler: Callable[[ActiveScanContext], Awaitable[list[ScanIssue]]]) -> Any:
         """The handler, reporting its progress to the Thornhook tab."""
@@ -92,6 +91,12 @@ class Checks:
             entry = self.runs.get((check_id, str(scan.request.get("flow_id") or "")))
             try:
                 issues = await handler(scan)
+            except Throttled as exc:
+                # Not the check's fault: raising would make Lanius suspend it after a few.
+                if entry is not None:
+                    entry["error"] = str(exc)
+                self.context.log.warning("%s stopped: %s", check_id, exc)
+                return []
             except Exception as exc:
                 if entry is not None:
                     entry["error"] = str(exc) or type(exc).__name__
@@ -204,8 +209,7 @@ class Checks:
             return []
         before = str(scan.request.get("response_body") or "")
         for payload in TRAVERSAL_PAYLOADS:
-            await self.pacer.wait()
-            response = await scan.send(payload)
+            response = await self.pacer.send(lambda: scan.send(payload))
             leaked = file_leak(str(response.get("response_body") or ""), before)
             if leaked:
                 return [ScanIssue(
@@ -222,8 +226,7 @@ class Checks:
             return []
         marker = f"X-Thornhook-{secrets.token_hex(4)}"
         for payload in split_payloads(point.base_value, marker):
-            await self.pacer.wait()
-            response = await scan.send(payload)
+            response = await self.pacer.send(lambda: scan.send(payload))
             if has_header(response.get("response_headers") or [], marker):
                 return [ScanIssue(
                     title="Response header injection", severity="high", confidence="certain",

@@ -195,8 +195,7 @@ class Sequencer:
                         return
                     pending -= 1
                 try:
-                    await self.pacer.wait()
-                    response = await scan.send_with()
+                    response = await self.pacer.send(scan.send_with)
                 except Exception as exc:  # job limit, cancellation, network
                     capture.error = str(exc) or type(exc).__name__
                     return

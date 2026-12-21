@@ -150,3 +150,133 @@ async def test_the_rate_is_a_project_setting_in_the_real_host(host) -> None:
     for bad in (0, 51, None):
         with pytest.raises(Exception, match="between 0.1 and 50"):
             await invoke("rate", requests_per_second=bad)
+
+
+# --- back-off --------------------------------------------------------------------------
+
+class Clock:
+    """Time that only moves when something sleeps."""
+
+    def __init__(self, monkeypatch: Any) -> None:
+        self.now = 1000.0
+        monkeypatch.setattr(pace, "time", SimpleNamespace(monotonic=lambda: self.now, time=time.time))
+        monkeypatch.setattr(pace.asyncio, "sleep", self.sleep)
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += max(seconds, 1e-6)
+
+
+def _server(clock: Clock, answers: list[Any]) -> tuple[Any, list[float]]:
+    """Gives the listed (status, headers) in turn, then 200 for ever."""
+    at: list[float] = []
+
+    async def send() -> Any:
+        at.append(clock.now)
+        status, headers = answers.pop(0) if answers else (200, [])
+        return status, headers, b"", "f"
+
+    return send, at
+
+
+def test_retry_after_seconds_date_or_nonsense() -> None:
+    from email.utils import formatdate
+
+    assert pace.retry_after([["Retry-After", "120"]]) == 120
+    assert 55 < pace.retry_after([["retry-after", formatdate(time.time() + 60, usegmt=True)]]) <= 60
+    assert pace.retry_after([["Retry-After", "Thu, 01 Jan 1970 00:00:00 GMT"]]) == 0
+    assert pace.retry_after([["Retry-After", "soon"]]) is None and pace.retry_after([]) is None
+    assert pace.retry_after([["Retry-After", "9" * 30]]) == pace.LONGEST_ASKED
+
+
+@pytest.mark.asyncio
+async def test_a_refused_request_waits_as_asked_and_is_sent_again(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 10)
+    send, at = _server(clock, [(200, []), (429, [["Retry-After", "40"]])])
+    assert [(await pacer.send(send))[0] for _ in range(4)] == [200] * 4
+    gaps = [b - a for a, b in zip(at, at[1:])]
+    assert gaps[0] == pytest.approx(0.1) and gaps[1] >= 39.99
+    assert gaps[2] == pytest.approx(0.2)  # half the rate afterwards
+    for _ in range(3 * pace.RECOVER_AFTER):
+        await pacer.send(send)
+    assert pacer.state()["speed_percent"] == 100
+    assert at[-1] - at[-2] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_without_retry_after_the_pause_doubles_and_then_gives_up(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 10)
+    send, at = _server(clock, [(429, [])] * 3)
+    with pytest.raises(pace.Throttled, match="429"):
+        await pacer.send(send)
+    assert [round(b - a) for a, b in zip(at, at[1:])] == [30, 60]
+    assert (await pacer.send(send))[0] == 200
+
+
+@pytest.mark.asyncio
+async def test_answers_already_under_way_count_as_one_event(monkeypatch) -> None:
+    Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 10)
+    for _ in range(5):
+        pacer._refused(429, [["Retry-After", "10"]])
+    assert pacer.state()["speed_percent"] == 50
+
+
+@pytest.mark.asyncio
+async def test_a_single_503_is_an_answer_a_run_of_them_is_load(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 10)
+    send, _ = _server(clock, [(503, []), (200, []), (503, []), (503, []), (503, [])])
+    assert [(await pacer.send(send))[0] for _ in range(5)] == [503, 200, 503, 503, 200]
+    assert clock.now > 1030
+    send, _ = _server(clock, [(503, [["Retry-After", "5"]])])
+    assert (await pacer.send(send))[0] == 200
+
+
+@pytest.mark.asyncio
+async def test_resume_ends_a_long_pause() -> None:
+    pacer = pace.Pacer(lambda: 50)
+    pacer._refused(429, [["Retry-After", "3600"]])
+    waiting = asyncio.create_task(pacer.wait())
+    await asyncio.sleep(0.05)
+    assert not waiting.done() and pacer.state()["paused_for"] > 3500
+    pacer.resume()
+    await asyncio.wait_for(waiting, 3)
+
+
+@pytest.mark.asyncio
+async def test_too_busy_is_never_taken_for_a_verdict(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    stored = {"method": "GET", "scheme": "https", "host": "a.test", "port": 443, "path": "/x", "status_code": 200,
+              "request_headers": [["Cookie", "s=1"]], "request_body_base64": "",
+              "response_body_base64": base64.b64encode(b"secret page of alice").decode()}
+    warnings: list[Any] = []
+    context = SimpleNamespace(
+        flows=SimpleNamespace(get=lambda *_a, **_k: stored), log=SimpleNamespace(warning=lambda *a: warnings.append(a)),
+        storage=SimpleNamespace(get=lambda _key, default=None, **_: default, set=lambda *_a, **_k: None))
+    scan = SimpleNamespace(request={"flow_id": "f"})
+
+    # Refused once: the finding is still made.
+    refusals = [1]
+
+    async def busy_once(*_args: Any) -> Any:
+        if refusals.pop() if refusals else 0:
+            return 429, [["Retry-After", "2"]], b"slow down", "f"
+        return 200, [], b"secret page of alice", "f"
+
+    auth = authz.Authz(context, pace.Pacer(lambda: 10), send=busy_once)
+    assert [i.title for i in await auth.report_check(scan)] == ["Access without credentials"]
+
+    # Refused every time: an error, not "enforced" and not "nothing found".
+    async def busy(*_args: Any) -> Any:
+        return 429, [], b"slow down", "f"
+
+    auth = authz.Authz(context, pace.Pacer(lambda: 10), send=busy)
+    (outcome,) = (await auth.test(auth._stored("f")))["results"]
+    assert outcome["verdict"] == "error" and "too busy" in outcome["error"]
+    check = checks.Checks(context, pace.Pacer(lambda: 10), send=busy)
+    check.runs[("check-cors", "f")] = {"done": 0, "total": 1, "issues": [], "error": None}
+    assert await check.tracked("check-cors", check.cors)(scan) == []
+    assert "not tested" in check.runs[("check-cors", "f")]["error"] and warnings
+    assert clock.now > 1000

@@ -202,13 +202,12 @@ class Authz:
         outcomes = []
         for profile in self.profiles(config):
             headers = apply_profile(item["headers"], profile)
-            await self.pacer.wait()
             try:
-                status, response_headers, body, flow_id = await self.send(
+                status, response_headers, body, flow_id = await self.pacer.send(lambda: self.send(
                     item["method"], item["url"], headers, item["body"], item.get("http_version") or "HTTP/1.1"
-                )
+                ))
                 error = None
-            except Exception as exc:  # timeout, scope guard, connection
+            except Exception as exc:  # timeout, scope guard, connection, server too busy
                 status, response_headers, body, flow_id, error = None, [], b"", None, str(exc) or type(exc).__name__
             location = next((v for k, v in response_headers if k.lower() == "location"), "")
             result, score = verdict(item["status"], item["response"], status, body, location, config["detector"])

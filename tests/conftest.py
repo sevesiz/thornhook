@@ -46,6 +46,12 @@ class _Free:
     async def rate(self) -> float:
         return 50.0
 
+    async def send(self, make):
+        return await make()
+
+    def paused_for(self) -> float:
+        return 0.0
+
 
 FREE = _Free()
 
