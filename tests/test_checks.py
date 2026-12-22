@@ -254,3 +254,49 @@ def test_checks_register_in_the_real_host(host) -> None:
     host.enable(PLUGIN_ID)
     listed = {c["id"] for c in host.registry.list()["active_scanners"]}
     assert {f"{PLUGIN_ID}.{c[0]}" for c in checks_module.CATALOGUE} <= listed
+
+
+@pytest.mark.asyncio
+async def test_an_ended_login_is_not_reported_as_clean() -> None:
+    checks, _, _ = make(lambda *_: (401, [], b"log in"))
+    stored = checks.context.flows.get("f1", in_scope_only=False)
+    stored.update(status_code=200, request_headers=[["Host", "app.test"], ["Cookie", "s=1"]])
+    checks.context.flows = SimpleNamespace(get=lambda *_a, **_k: stored)
+    with pytest.raises(checks_module.LoginEnded, match="200 when captured, 401 now"):
+        await checks.begin({"flow_id": "f1", "checks": ["check-traversal"]})
+    result = await checks.sweep(["f1"], [])
+    assert "no longer works" in result["not_scanned"]["f1"] and result["nothing_found"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_login_that_ends_during_the_scan_is_an_error() -> None:
+    checks = checks_module.Checks(SimpleNamespace(log=SimpleNamespace(warning=lambda *_: None)), FREE)
+    scan, _ = _point("query", "file", "a.txt", lambda p: ([], "log in"))
+    inner = scan.send
+
+    async def refused(payload: str) -> Any:
+        return {**await inner(payload), "status_code": 401}
+
+    scan.send = refused
+    scan.request["status_code"] = 200
+    checks.runs[("check-traversal", "f1")] = entry = {"done": 0, "total": 1, "issues": [], "error": None}
+    assert await checks.tracked("check-traversal", checks.traversal)(scan) == []
+    assert "does not work any more" in entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_answers_with_findings_only() -> None:
+    checks, scan, _ = make(lambda *_: (200, [], FRONT))
+
+    async def start(check_id: str, flow_id: str, **_: Any) -> dict[str, Any]:
+        if check_id == "check-traversal":
+            raise RuntimeError("request has no insertion points")
+        checks.runs[(check_id, flow_id)].update(done=1, issues=["CORS"] if check_id == "check-cors" else [])
+        return {"total": 1}
+
+    checks.context.scanner = SimpleNamespace(start=start)
+    result = await checks.sweep(["f1"], [])
+    assert [f["check"] for f in result["found"]] == ["check-cors"]
+    assert (result["still_running"], result["nothing_found"], result["errors"], result["not_scanned"]) == (0, 3, [], {})
+    with pytest.raises(checks_module.ChecksError, match="checks are"):
+        await checks.sweep(["f1"], ["list"])

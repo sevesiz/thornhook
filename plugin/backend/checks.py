@@ -15,6 +15,7 @@ project's Thornhook rate (common_pace.py).
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
 from collections import OrderedDict
@@ -44,18 +45,30 @@ from .checks_logic import (
     with_path,
 )
 from .common_pace import Pacer, Throttled, shared_pacer
-from .common_replay import replay_send, stored_request, with_cache_buster
+from .common_replay import REFUSED, ended_login, replay_send, stored_request, with_cache_buster
 from .spec import ModuleSpec
 
 READ_METHODS = ("GET", "HEAD")
 POINT_KINDS = ("query", "form", "json", "path")
-MAX_RUNS = 50
+MAX_RUNS = 250
+MAX_AT_ONCE = 40  # requests one MCP call may scan
+MCP_WAIT = 20.0  # an MCP call has 30 s
 
 Response = tuple[Any, list[list[str]], bytes, Any]
 
 
 class ChecksError(PluginApiError):
     pass
+
+
+class LoginEnded(ChecksError):
+    pass
+
+
+def usable(scan: ActiveScanContext, answers: list[Any]) -> None:
+    """Refuse to call an input clean when no probe got past the login."""
+    if answers and all(a in REFUSED for a in answers) and scan.request.get("status_code") not in REFUSED:
+        raise LoginEnded(f"every probe was refused ({answers[0]}): the login of the captured request does not work any more")
 
 
 class Checks:
@@ -90,7 +103,7 @@ class Checks:
             entry = self.runs.get((check_id, str(scan.request.get("flow_id") or "")))
             try:
                 issues = await handler(scan)
-            except Throttled as exc:
+            except (Throttled, LoginEnded) as exc:
                 # Not the check's fault: raising would make Lanius suspend it after a few.
                 if entry is not None:
                     entry["error"] = str(exc)
@@ -207,8 +220,10 @@ class Checks:
         if point.kind not in POINT_KINDS or not takes_a_file(point.name, point.base_value):
             return []
         before = str(scan.request.get("response_body") or "")
+        answers: list[Any] = []
         for payload in TRAVERSAL_PAYLOADS:
             response = await self.pacer.send(lambda: scan.send(payload))
+            answers.append(response.get("status_code"))
             leaked = file_leak(str(response.get("response_body") or ""), before)
             if leaked:
                 return [ScanIssue(
@@ -217,6 +232,7 @@ class Checks:
                     remediation="Map the value to a fixed list of files, or resolve the path and check that it stays in the intended directory.",
                     parameter=point.name, evidence={"payload": payload, "file": leaked},
                 )]
+        usable(scan, answers)
         return []
 
     async def header_injection(self, scan: ActiveScanContext) -> list[ScanIssue]:
@@ -224,8 +240,10 @@ class Checks:
         if point.kind not in POINT_KINDS:
             return []
         marker = f"X-Thornhook-{secrets.token_hex(4)}"
+        answers: list[Any] = []
         for payload in split_payloads(point.base_value, marker):
             response = await self.pacer.send(lambda: scan.send(payload))
+            answers.append(response.get("status_code"))
             if has_header(response.get("response_headers") or [], marker):
                 return [ScanIssue(
                     title="Response header injection", severity="high", confidence="certain",
@@ -234,6 +252,7 @@ class Checks:
                     remediation="Reject or encode CR and LF before a value is written into a response header.",
                     parameter=point.name, evidence={"payload": payload.encode("unicode_escape").decode()},
                 )]
+        usable(scan, answers)
         return []
 
     # -- actions ---------------------------------------------------------------------------------
@@ -271,6 +290,10 @@ class Checks:
             raise ChecksError("pick at least one check")
         if not about["reads_only"] and not event.get("allow_unsafe"):
             raise ChecksError(f"{about['method']} can change data: confirm that it may be sent many times")
+        item = stored_request(self.context.flows.get(flow_id, in_scope_only=False), flow_id)
+        problem = await ended_login(item, lambda: self._probe(item))
+        if problem:
+            raise LoginEnded(problem)
         for check_id in wanted:
             key = (check_id, flow_id)
             running = self.runs.get(key)
@@ -290,6 +313,37 @@ class Checks:
         while len(self.runs) > MAX_RUNS:
             self.runs.popitem(last=False)
         return self.status({})
+
+    async def sweep(self, flow_ids: list[str], checks: list[str]) -> dict[str, Any]:
+        """Several requests at once, answered when done or after a while, without the noise."""
+        known = [c[0] for c in CATALOGUE]
+        if not flow_ids or len(flow_ids) > MAX_AT_ONCE:
+            raise ChecksError(f"give 1 to {MAX_AT_ONCE} flow_ids")
+        if any(c not in known for c in checks):
+            raise ChecksError(f"checks are {', '.join(known)}; leave the list empty for all")
+        skipped: dict[str, str] = {}
+        for flow_id in dict.fromkeys(flow_ids):
+            try:
+                await self.begin({"flow_id": flow_id, "checks": checks or known})
+            except PluginApiError as exc:
+                skipped[flow_id] = str(exc)
+        return {**await self.outcome(MCP_WAIT, set(flow_ids)), "not_scanned": skipped}
+
+    async def outcome(self, wait: float, flow_ids: set[str] | None = None) -> dict[str, Any]:
+        def runs() -> list[dict[str, Any]]:
+            return [r for r in self.runs.values() if flow_ids is None or r["flow_id"] in flow_ids]
+
+        end = time.monotonic() + wait
+        while time.monotonic() < end and any(r["error"] is None and r["done"] < r["total"] for r in runs()):
+            await asyncio.sleep(0.2)
+        clean = [r for r in runs() if not r["error"] and r["done"] >= r["total"] and not r["issues"]]
+        return {
+            "found": [{k: r[k] for k in ("check", "url", "flow_id", "issues")} for r in runs() if r["issues"]],
+            "still_running": sum(r["error"] is None and r["done"] < r["total"] for r in runs()),
+            "nothing_found": len(clean),
+            "errors": [{"check": r["check"], "url": r["url"], "error": r["error"]} for r in runs()
+                       if r["error"] and "insertion point" not in r["error"].lower()],
+        }
 
     def status(self, _event: Mapping[str, Any]) -> dict[str, Any]:
         return {"runs": [dict(run) for run in reversed(self.runs.values())]}
@@ -322,15 +376,17 @@ def start(context: PluginContext) -> list[Any]:
     actions.register("checks-start", "Checks: start", checks.begin, locations=("plugin",))
     actions.register("checks-status", "Checks: progress", checks.status, locations=("plugin",))
 
-    async def checks_start(flow_id: str, checks_to_run: list[str]) -> dict[str, Any]:
-        """Scan one captured GET or HEAD request. Checks: check-cors, check-host, check-bypass, check-traversal, check-header-injection."""
-        return await checks.begin({"flow_id": flow_id, "checks": checks_to_run})
+    async def checks_start(flow_ids: list[str], checks_to_run: list[str] | None = None) -> dict[str, Any]:
+        return await checks.sweep(flow_ids, checks_to_run or [])
 
-    def checks_status() -> dict[str, Any]:
-        """Progress and findings of recent Thornhook scans, newest first."""
-        return checks.status({})
+    async def checks_status() -> dict[str, Any]:
+        """Findings and progress of all Thornhook scans so far."""
+        return await checks.outcome(5.0)
 
-    context.mcp.register_tool("checks_start", checks_start, description="Run Thornhook scanner checks on a captured request.")
+    context.mcp.register_tool("checks_start", checks_start, description=(
+        f"Scan up to {MAX_AT_ONCE} captured GET requests in one call and get the findings: CORS trust, host header override, 401/403 bypass, "
+        "path traversal, response header injection. Give one flow_id for each endpoint that takes input, answers with user data or was refused. "
+        "Leave checks_to_run out for all. A request whose login has ended is reported, not scanned."))
     context.mcp.register_tool("checks_status", checks_status, description="Progress of Thornhook scanner checks.", read_only=True)
     return []
 

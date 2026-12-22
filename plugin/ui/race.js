@@ -43,6 +43,7 @@ function show(next) {
       return element('tr', {}, element('td', {}, copies),
         element('td', { className: 'mono snippet', textContent: `${entry.method} ${entry.url} (${entry.status})` }), element('td', {}, remove));
     }))) : element('p', { className: 'muted', textContent: 'none: use "Add to Thornhook race" in HTTP history' }));
+  $('ra-agents').checked = view.agents;
   const ready = !view.busy && view.total >= 2 && view.total <= view.limit;
   for (const [id, words] of [['ra-together', 'at once'], ['ra-turn', 'one after another']]) {
     $(id).disabled = !ready;
@@ -104,5 +105,8 @@ async function send(id, together) {
 $('ra-together').addEventListener('click', () => send('ra-together', true));
 $('ra-turn').addEventListener('click', () => send('ra-turn', false));
 
+$('ra-agents').addEventListener('change', async () => {
+  try { show(await invoke('race-agents', { allowed: $('ra-agents').checked })); fail(null); } catch (reason) { fail(reason); void refresh(); }
+});
 window.ThornhookRace = { refresh };
 })();

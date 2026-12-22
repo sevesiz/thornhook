@@ -27,12 +27,12 @@ def _backend():
     module = importlib.util.module_from_spec(spec)
     sys.modules["th_race_backend"] = module
     spec.loader.exec_module(module)
-    from th_race_backend import race, race_engine
+    from th_race_backend import race, race_engine, race_policies
 
-    return race, race_engine
+    return race, race_engine, race_policies
 
 
-race_module, engine = _backend()
+race_module, engine, policies_module = _backend()
 
 
 @pytest.fixture(scope="module")
@@ -263,12 +263,12 @@ def _options(**changes: Any) -> Any:
 
 
 def test_upstream_settings() -> None:
-    assert race_module.upstream_proxy(_options()) is None
-    assert race_module.upstream_proxy(_options(mode=["upstream:http://127.0.0.1:3128"])) == ("127.0.0.1", 3128)
-    assert race_module.upstream_proxy(_options(mode=["upstream:http://127.0.0.1:3128@8080"])) == ("127.0.0.1", 3128)
+    assert policies_module.upstream_proxy(_options()) is None
+    assert policies_module.upstream_proxy(_options(mode=["upstream:http://127.0.0.1:3128"])) == ("127.0.0.1", 3128)
+    assert policies_module.upstream_proxy(_options(mode=["upstream:http://127.0.0.1:3128@8080"])) == ("127.0.0.1", 3128)
     for changes in ({"mode": ["upstream:https://p.test:443"]}, {"mode": ["upstream:http://p.test:80"], "upstream_auth": "a:b"}):
         with pytest.raises(race_module.RaceInputError, match="own address"):
-            race_module.upstream_proxy(_options(**changes))
+            policies_module.upstream_proxy(_options(**changes))
 
 
 # --- the module --------------------------------------------------------------------------------------------
@@ -297,7 +297,7 @@ def make(port: int = 80, *, options: Any = None, hooks: Any = None, count: int =
 
     from mitmproxy import ctx
     ctx.master = SimpleNamespace(addons=SimpleNamespace(handle_lifecycle=lifecycle))
-    context = SimpleNamespace(flows=SimpleNamespace(get=get), log=SimpleNamespace(warning=lambda *_a, **_k: None),
+    context = SimpleNamespace(settings=SimpleNamespace(get=lambda _key: False), flows=SimpleNamespace(get=get), log=SimpleNamespace(warning=lambda *_a, **_k: None),
                               tasks=SimpleNamespace(create=lambda c: context.running.append(asyncio.ensure_future(c))), running=[])
     races = race_module.Race(context, pacer, policies=Policies)
     races.add({"flow_id": "f"})
@@ -397,13 +397,32 @@ async def test_a_race_waits_for_a_pause_and_is_counted() -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_starting_from_mcp_or_without_scope(host) -> None:
+async def test_mcp_tools_and_scope(host) -> None:
     host.enable(PLUGIN_ID)
     listed = host.registry.list()
-    assert [t["id"] for t in listed["mcp_tools"] if "race" in t["id"]] == [f"{PLUGIN_ID}.race_results"]
+    assert [t["id"] for t in listed["mcp_tools"] if "race" in t["id"]] == [f"{PLUGIN_ID}.race_start", f"{PLUGIN_ID}.race_results"]
+    seen = await host.registry.invoke_action(f"{PLUGIN_ID}.race-view", {"location": "plugin"})
+    assert seen["result"]["agents"] is False if "result" in seen else seen["agents"] is False  # off until the person allows it
     host.registry.scope_predicate = lambda *_: False
     from app.db.store import FlowRecord
 
     host.store.upsert(FlowRecord(id="f", method="GET", scheme="https", host="other.test", port=443, path="/", started_at=1.0, status_code=200))
     with pytest.raises(Exception, match="outside project scope"):
         await host.registry.invoke_action(f"{PLUGIN_ID}.race-add", {"location": "history", "flow_id": "f"})
+
+
+@pytest.mark.asyncio
+async def test_agents_need_the_persons_permission() -> None:
+    shop = Shop()
+    async with h1_server(shop) as (port, _):
+        races, *_ = make(port)
+        allowed: dict[str, Any] = {}
+        races.context.settings = SimpleNamespace(get=allowed.get, set=allowed.__setitem__)
+        with pytest.raises(race_module.RaceInputError, match="not allowed agents"):
+            await races.by_agent("f", 5, True)
+        races.agents({"allowed": True})
+        kept = races.entries
+        run = await races.by_agent("f", 5, True, "code=FRESH")
+    assert run["done"] and run["error"] is None and sum(k["count"] for k in run["kinds"]) == 5
+    assert shop.bodies == [b"code=FRESH"] * 5
+    assert races.entries is kept

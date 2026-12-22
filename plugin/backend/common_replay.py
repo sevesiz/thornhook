@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 TIMEOUT = 30.0
@@ -53,6 +53,27 @@ async def replay_send(
         flow.response.get_content(strict=False) or b"",
         flow.id,
     )
+
+
+CREDENTIALS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token")
+REFUSED = (401, 403)
+
+
+async def ended_login(item: Mapping[str, Any], send: Callable[[], Awaitable[Any]]) -> str | None:
+    """Why testing this captured request is pointless now, or None.
+
+    With a login that has ended every probe gets the same refusal, and "nothing
+    found" would be a lie. send repeats the request unchanged. Requests that
+    could change data are not repeated for this.
+    """
+    before = item["status"]
+    if item["method"] not in ("GET", "HEAD") or before in REFUSED or not any(str(h[0]).lower() in CREDENTIALS for h in item["headers"]):
+        return None
+    now = (await send())[0]
+    if now in REFUSED or (now in (301, 302, 303, 307, 308) and before and before < 300):
+        return (f"the login in this captured request no longer works: {before} when captured, {now} now. "
+                "Send the request with a working login and test that one, or set up session handling")
+    return None
 
 
 def with_cache_buster(url: str, token: str) -> str:

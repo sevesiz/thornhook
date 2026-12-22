@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
 from .common_pace import Pacer, Throttled, shared_pacer
-from .common_replay import decompressed, replay_send, stored_request, with_cache_buster
+from .common_replay import decompressed, ended_login, replay_send, stored_request, with_cache_buster
 from .rules_logic import (
     METHODS,
     RuleError,
@@ -266,6 +266,11 @@ class Rules:
             return self.progress({"flow_id": flow_id})
         if rule["type"] == "input" and str(flow.get("method") or "GET").upper() not in METHODS and not event.get("allow_unsafe"):
             raise RulesError(f"{flow.get('method')} can change data: confirm that it may be sent many times")
+        item = stored_request(flow, str(flow_id))
+        problem = await ended_login(item, lambda: self.pacer.send(lambda: self.send(
+            item["method"], with_cache_buster(item["url"], secrets.token_hex(4)), item["headers"], item["body"], item["http_version"])))
+        if problem:
+            raise RulesError(problem)
         check = REQUEST_CHECK if rule["type"] == "request" else INPUT_CHECK
         if (check, str(flow_id)) in self.only:
             raise RulesError("another rule is still running on this request")

@@ -8,7 +8,7 @@ Status: early development, private.
 
 One package with feature modules that can be switched on and off in the plugin's settings. The plan is in the design notes kept outside this repository. Planned first modules: authorization testing across user profiles, session handling rules, token randomness analysis, and analysis of captured scripts and source maps.
 
-The plugin uses only the public `lanius_sdk` and mitmproxy APIs. It contains no Lanius code and makes no network connections of its own; requests to a target are sent only when the user starts them, through Lanius's own Replay and scope path.
+The plugin uses only the public `lanius_sdk` and mitmproxy APIs. It contains no Lanius code and makes no network connections of its own except to the target for a race, after Lanius's own hooks have allowed it. An agent can start a race only if the user allowed that in the Race panel; requests to a target are sent only when the user, or an agent the user connected over MCP, starts them, through Lanius's own Replay and scope path.
 
 ## Layout
 
