@@ -22,6 +22,7 @@ import re
 import threading
 import time
 from typing import Any, Awaitable, Callable, Mapping
+from urllib.parse import urlsplit
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
@@ -34,7 +35,8 @@ from .authz_compare import (
     validate_profile,
     verdict,
 )
-from .common_pace import Pacer, shared_pacer
+from .common_access import compare_access, login_of
+from .common_pace import BY_AGENT, Pacer, agent_limits, shared_pacer
 from .common_replay import replay_send as common_send, stored_request
 from .spec import ModuleSpec
 
@@ -46,6 +48,8 @@ QUEUE_SIZE = 200
 WORKERS = 2
 REPORT_CHECK = "authz-report"
 MARK = "thornhook.authz"
+MAX_COMPARED = 40
+MCP_SECONDS = 22.0  # an MCP call has 30 s
 
 # (method, url, headers, body, http_version) -> (status, headers, body, flow id)
 Sender = Callable[[str, str, list[list[str]], bytes, str], Awaitable[tuple[int | None, list[list[str]], bytes, str | None]]]
@@ -249,6 +253,29 @@ class Authz:
             raise AuthzError(str(exc)) from exc
         return stored_request(flow, flow_id)
 
+    async def compare(self, flow_ids: list[str], accounts: Mapping[str, str]) -> dict[str, Any]:
+        """For agents: many captured requests, each with every account and without a login."""
+        if not flow_ids or len(flow_ids) > MAX_COMPARED or len(accounts) > MAX_PROFILES:
+            raise AuthzError(f"give 1 to {MAX_COMPARED} flow_ids and up to {MAX_PROFILES} accounts")
+        BY_AGENT.set(True)
+        logins = {}
+        for name, flow_id in accounts.items():
+            logins[name] = login_of(self.context.flows.get(flow_id, in_scope_only=False))
+            if not logins[name]:
+                raise AuthzError(f"the request given for {name} carries no login")
+        items = [self._stored(flow_id) for flow_id in dict.fromkeys(flow_ids)]
+        sites = {urlsplit(item["url"]).netloc for item in items} | {urlsplit(self._stored(f)["url"]).netloc for f in accounts.values()}
+        if len(sites) != 1:
+            raise AuthzError("all requests and accounts must be of the same host: a login is not sent anywhere else")
+        for item in items:
+            agent_limits(item["url"])
+
+        async def send(item: Mapping[str, Any], headers: list[list[str]], _account: str) -> tuple[Any, bytes, Any]:
+            status, _, body, new_id = await self.pacer.send(lambda: self.send(item["method"], item["url"], headers, item["body"], item["http_version"]))
+            return status, body, new_id
+
+        return await compare_access(items, logins, send, MCP_SECONDS)
+
     def _check_method(self, item: Mapping[str, Any]) -> None:
         if item["method"] not in SAFE_METHODS and not self.config()["unsafe_methods"]:
             raise AuthzError(f"{item['method']} can change data: allow other methods in the Authorization settings first")
@@ -351,8 +378,15 @@ def start(context: PluginContext) -> list[Any]:
         result = authz.test_flow({"flow_id": flow_id})
         return {"queued": result["queued"]}
 
+    async def access_compare(flow_ids: list[str], accounts: dict[str, str] | None = None) -> dict[str, Any]:
+        return await authz.compare(flow_ids, accounts or {})
+
+    context.mcp.register_tool("access_compare", access_compare, description=(
+        f"Who else gets these answers? Sends up to {MAX_COMPARED} captured GET requests again as each account and without a login, and returns only the exceptions. "
+        "accounts: a name of your choice and a flow_id of a request made by, or a sign-in of, that user, such as {\"member\": \"...\", \"other company\": \"...\"}. "
+        "The quickest way to find missing authorization: give every GET that carries an id or returns data of a user or company, and at least one account from another company."))
     context.mcp.register_tool("authz_results", authz_results, description="Authorization test results.", read_only=True)
-    context.mcp.register_tool("authz_test", authz_test, description="Test one captured request with every profile.")
+    context.mcp.register_tool("authz_test", authz_test, description="Test one captured request with the profiles the person has set up. To compare accounts from captured traffic use access_compare.")
     return [_Addon(authz)]
 
 

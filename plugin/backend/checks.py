@@ -44,7 +44,7 @@ from .checks_logic import (
     takes_a_file,
     with_path,
 )
-from .common_pace import Pacer, Throttled, shared_pacer
+from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
 from .common_replay import REFUSED, ended_login, replay_send, stored_request, with_cache_buster
 from .spec import ModuleSpec
 
@@ -101,9 +101,10 @@ class Checks:
 
         async def run(scan: ActiveScanContext) -> list[ScanIssue]:
             entry = self.runs.get((check_id, str(scan.request.get("flow_id") or "")))
+            BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
             try:
                 issues = await handler(scan)
-            except (Throttled, LoginEnded) as exc:
+            except (Throttled, PluginApiError) as exc:
                 # Not the check's fault: raising would make Lanius suspend it after a few.
                 if entry is not None:
                     entry["error"] = str(exc)
@@ -301,7 +302,7 @@ class Checks:
                 continue
             # Listed before the job starts: it can finish before start() returns.
             entry = {"check": check_id, "title": known[check_id][1], "flow_id": flow_id, "url": about["url"],
-                     "at": time.time(), "done": 0, "total": 1, "issues": [], "error": None}
+                     "at": time.time(), "done": 0, "total": 1, "issues": [], "error": None, "agent": BY_AGENT.get()}
             self.runs.pop(key, None)
             self.runs[key] = entry
             try:
@@ -322,8 +323,10 @@ class Checks:
         if any(c not in known for c in checks):
             raise ChecksError(f"checks are {', '.join(known)}; leave the list empty for all")
         skipped: dict[str, str] = {}
+        BY_AGENT.set(True)
         for flow_id in dict.fromkeys(flow_ids):
             try:
+                agent_limits(str(self.describe({"flow_id": flow_id})["url"]))
                 await self.begin({"flow_id": flow_id, "checks": checks or known})
             except PluginApiError as exc:
                 skipped[flow_id] = str(exc)

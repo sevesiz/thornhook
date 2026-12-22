@@ -426,3 +426,13 @@ async def test_agents_need_the_persons_permission() -> None:
     assert run["done"] and run["error"] is None and sum(k["count"] for k in run["kinds"]) == 5
     assert shop.bodies == [b"code=FRESH"] * 5
     assert races.entries is kept
+
+
+@pytest.mark.asyncio
+async def test_an_agent_may_give_the_body_as_json() -> None:
+    shop = Shop()
+    async with h1_server(shop) as (port, _):
+        races, *_ = make(port)
+        races.context.settings = SimpleNamespace(get=lambda _key: True)
+        await races.by_agent("f", 3, True, {"code": "FRESH"})
+    assert shop.bodies == [b'{"code": "FRESH"}'] * 3

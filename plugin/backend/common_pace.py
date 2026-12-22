@@ -24,6 +24,7 @@ one limit; Thornhook's setting decides when both are there.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import math
 import random
 import sys
@@ -52,6 +53,17 @@ PLAIN_503 = 3  # one 503 can be our payload breaking the page, a run of them is 
 RECOVER_AFTER = 20  # good answers before the rate goes up again
 
 T = TypeVar("T")
+
+# Set while a request is sent for an agent (MCP), so Thornhook AI's limits count it.
+BY_AGENT: contextvars.ContextVar[bool] = contextvars.ContextVar("thornhook_by_agent", default=False)
+
+
+def agent_limits(url: str = "", count: int = 0) -> None:
+    """Ask Thornhook AI, when it is there, whether an agent may send this. Raises if not."""
+    gate = getattr(_peers(), "agent_gate", None)
+    gate = gate() if gate is not None else None
+    if gate is not None:
+        gate(url, count)
 
 RATE_SETTING = SettingDefinition(
     RATE_KEY,
@@ -155,6 +167,8 @@ class Pacer:
         """Send when it is this request's turn, and again if the server was too busy."""
         for _ in range(ATTEMPTS):
             await self.wait()
+            if BY_AGENT.get():
+                agent_limits(count=1)
             answer = await make()
             if isinstance(answer, Mapping):  # a scan job's response
                 status, headers = answer.get("status_code"), answer.get("response_headers")

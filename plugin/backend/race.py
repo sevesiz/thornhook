@@ -19,13 +19,14 @@ a server has asked for a pause, and each one has to be confirmed.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from lanius_sdk import PluginApiError, PluginContext, SettingDefinition
 
-from .common_pace import Pacer, shared_pacer
+from .common_pace import Pacer, agent_limits, shared_pacer
 from .common_replay import decompressed, replay_send, stored_request
 from .race_engine import RaceError
 from .race_policies import MAX_REQUESTS, Policies, RaceInputError, send_together, summarize
@@ -104,7 +105,7 @@ class Race:
         self.context.settings.set(AGENTS_KEY, event["allowed"])
         return self.view({})
 
-    async def by_agent(self, flow_id: str, copies: int, together: bool, body: str | None = None) -> dict[str, Any]:
+    async def by_agent(self, flow_id: str, copies: int, together: bool, body: Any = None) -> dict[str, Any]:
         if self.context.settings.get(AGENTS_KEY) is not True:
             raise RaceInputError("the person has not allowed agents to start races (Thornhook tab, Race conditions)")
         if self.busy:
@@ -115,7 +116,8 @@ class Race:
             self.add({"flow_id": flow_id})
             self.group({"copies": {flow_id: copies}})
             if body is not None:
-                self.entries[0]["body"] = body  # a code that has not been used up yet
+                self.entries[0]["body"] = body if isinstance(body, str) else json.dumps(body)  # a code that has not been used up yet
+            agent_limits(self.entries[0]["url"], copies)
             await self.start({"together": together, "confirmed": copies})
         finally:
             self.entries = kept  # the person's own group stays as it was
@@ -198,7 +200,7 @@ def start(context: PluginContext) -> list[Any]:
     actions.register("race-group", "Race: number of copies", races.group, locations=("plugin",))
     actions.register("race-start", "Race: send", races.start, locations=("plugin",))
 
-    async def race_start(flow_id: str, copies: int = 10, together: bool = True, body: str | None = None) -> dict[str, Any]:
+    async def race_start(flow_id: str, copies: int = 10, together: bool = True, body: Any = None) -> dict[str, Any]:
         return await races.by_agent(flow_id, copies, together, body)
 
     def race_results() -> dict[str, Any]:
@@ -207,7 +209,7 @@ def start(context: PluginContext) -> list[Any]:
 
     context.mcp.register_tool("race_start", race_start, description=(
         "Send copies of one captured request at the same moment (single packet or last byte), for limits that are checked and then used up: codes, balances, votes, invitations. "
-        "A value that is already used up proves nothing: give a body with a fresh one. together false sends them in turn, to compare. The person must have allowed this."))
+        "A value that is already used up proves nothing: give a body with a fresh one. together false sends them in turn, to compare. If done is false, read the rest with race_results. The person must have allowed this."))
     context.mcp.register_tool("race_results", race_results, description="Results of Thornhook races.", read_only=True)
     return []
 

@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
-from .common_pace import Pacer, Throttled, shared_pacer
+from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
 from .common_replay import decompressed, ended_login, replay_send, stored_request, with_cache_buster
 from .rules_logic import (
     METHODS,
@@ -137,9 +137,10 @@ class Rules:
     async def _tracked(self, check: str, scan: ActiveScanContext, work: Any) -> list[ScanIssue]:
         flow_id = str(scan.request.get("flow_id") or "")
         entry = self.tries.get((self.only.get((check, flow_id), ""), flow_id))
+        BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
         try:
             issues = await work(scan, self._chosen(check, flow_id))
-        except Throttled as exc:
+        except (Throttled, PluginApiError) as exc:
             self.context.log.warning("rules stopped: %s", exc)
             if entry is not None:
                 entry["error"] = str(exc)
@@ -255,7 +256,7 @@ class Rules:
         rule = next((r for r in self.rules() if r["id"] == event.get("rule")), None)
         if rule is None:
             raise RulesError("no such rule; save the rules first")
-        entry: dict[str, Any] = {"rule": rule["id"], "flow_id": flow_id, "done": 0, "total": 1, "started": False, "matched": [], "error": None}
+        entry: dict[str, Any] = {"rule": rule["id"], "flow_id": flow_id, "done": 0, "total": 1, "started": False, "matched": [], "error": None, "agent": BY_AGENT.get()}
         key = (rule["id"], str(flow_id))
         if rule["type"] == "passive":
             headers = flow.get("response_headers") or []
@@ -324,6 +325,8 @@ def start(context: PluginContext) -> list[Any]:
 
     async def rules_try(rule: str, flow_id: str) -> dict[str, Any]:
         """Run one saved rule on a captured GET request. Request and input rules send traffic; read the outcome with rules_progress."""
+        agent_limits(str(rules.describe({"flow_id": flow_id})["url"]))
+        BY_AGENT.set(True)
         return await rules.attempt({"rule": rule, "flow_id": flow_id})
 
     def rules_progress(flow_id: str) -> dict[str, Any]:

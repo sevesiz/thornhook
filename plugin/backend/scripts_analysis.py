@@ -48,7 +48,7 @@ _LOGIN_PAIR = re.compile(
 _PLACEHOLDER = re.compile(r"(?i)^(?:x+|\*+|your|example|changeme|placeholder|undefined|null|true|false|test|sample|<|\$\{|\{\{|%s)")
 
 _ENDPOINT = re.compile(
-    r"""(?<![\w$\\])["'`]((?:https?:)?//[^\s"'`<>\\]{3,300}|/[A-Za-z0-9_\-.~%:@!$&()*+,;=/?#{}\[\]]{1,300})["'`]"""
+    r"""(?<![\w$\\])["'`]((?:(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s{1,3})?(?:(?:https?:)?//[^\s"'`<>\\]{3,300}|/[A-Za-z0-9_\-.~%:@!$&()*+,;=/?#{}\[\]]{1,300}))["'`]"""
 )
 _NOT_ENDPOINT = re.compile(r"^/(?:/|\*|\s)|[<>]|^/[^A-Za-z0-9_{]|^/$")
 _ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|css|map|mp4|webm|mp3)(?:[?#]|$)", re.I)
@@ -180,12 +180,14 @@ def find_secrets(text: str) -> list[dict[str, Any]]:
 def find_endpoints(text: str) -> list[str]:
     found: dict[str, None] = {}
     for match in _ENDPOINT.finditer(text):
-        value = match.group(1)
+        # A route table writes "GET /api/users/:id": the method is worth keeping.
+        method, _, value = match.group(1).rpartition(" ")
+        method = method.strip()
         if _NOT_ENDPOINT.search(value) or _ASSET.search(value):
             continue
         if value.startswith("//") and "." not in value[2:].split("/", 1)[0]:
             continue
-        found.setdefault(value, None)
+        found.setdefault(f"{method} {value}" if method else value, None)
         if len(found) >= MAX_ENDPOINTS:
             break
     return list(found)

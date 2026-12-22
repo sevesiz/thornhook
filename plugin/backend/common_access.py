@@ -1,0 +1,89 @@
+"""Who else gets this answer? Captured requests sent again with other logins.
+
+One call for many requests and accounts, answered with the exceptions only.
+The same file in Thornhook and Thornhook AI. Sends GET and HEAD.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+
+from lanius_sdk import PluginApiError
+
+from .common_replay import CREDENTIALS, REFUSED
+from .common_text import similarity
+
+SAME = 0.95  # share of the text that has to be equal
+METHODS = ("GET", "HEAD")
+NOTE = ("The same answer is only a lead: colleagues may share data by design, and some pages are public. "
+        "Look for data that belongs to someone else, and at what differs from similar requests that are refused.")
+
+
+def login_of(flow: Mapping[str, Any]) -> list[list[str]]:
+    """The credential headers of a captured exchange, with cookies its answer set."""
+    headers = [[str(k), str(v)] for k, v in flow.get("request_headers") or [] if str(k).lower() in CREDENTIALS]
+    jar = [str(v).split(";", 1)[0] for k, v in flow.get("response_headers") or [] if str(k).lower() == "set-cookie"]
+    if jar:
+        old = next((h for h in headers if h[0].lower() == "cookie"), None)
+        pairs = dict(p.strip().split("=", 1) for p in (old[1].split(";") if old else []) if "=" in p)
+        pairs.update(p.split("=", 1) for p in jar if "=" in p)
+        headers = [h for h in headers if h[0].lower() != "cookie"] + [["Cookie", "; ".join(f"{k}={v}" for k, v in pairs.items())]]
+    return headers
+
+
+async def compare_access(
+    items: Sequence[Mapping[str, Any]], accounts: Mapping[str, list[list[str]]],
+    send: Callable[[Mapping[str, Any], list[list[str]], str], Awaitable[tuple[Any, bytes, Any]]], seconds: float,
+) -> dict[str, Any]:
+    """items: common_replay.stored_request. send(item, headers, account) -> (status, body, flow id)."""
+    out: dict[str, Any] = {"same_answer_for_others": [], "same_answer_without_login": [], "another_answer": [], "refused_for_all": 0,
+                           "not_tested": {}, "not_finished": []}
+    accepted: set[str] = set()
+    end = time.monotonic() + seconds
+    for item in items:
+        flow_id = item["flow_id"]
+        if item["method"] not in METHODS:
+            out["not_tested"][flow_id] = f"{item['method']} can change data"
+            continue
+        if not item["status"] or item["status"] >= 300:
+            out["not_tested"][flow_id] = f"it was answered {item['status']} when captured"
+            continue
+        if time.monotonic() > end:
+            out["not_finished"].append(flow_id)
+            continue
+        plain = [list(h) for h in item["headers"] if str(h[0]).lower() not in CREDENTIALS]
+        own = sorted(str(h[1]) for h in item["headers"] if str(h[0]).lower() in CREDENTIALS)
+        same, other = {}, {}
+        for name, login in {"none": [], **accounts}.items():
+            if login and sorted(str(h[1]) for h in login) == own:
+                accepted.add(name)
+                continue
+            try:
+                status, body, new_id = await send(item, [*plain, *login], name)
+            except PluginApiError as exc:
+                return {**out, "stopped": str(exc), "not_finished": [i["flow_id"] for i in items[items.index(item):]], "note": NOTE}
+            except Exception as exc:
+                out["not_tested"][flow_id] = str(exc) or type(exc).__name__
+                break
+            if status in REFUSED or status == 404 or (status and 300 <= status < 400):
+                continue
+            if status and status < 300:
+                accepted.add(name)
+            if status and status < 300 and similarity(item["response"], body) >= SAME:
+                same[name] = new_id
+            elif status and status < 300:
+                other[name] = new_id
+        row = {"request": f"{item['method']} {item['url']}", "flow_id": flow_id}
+        if "none" in same:
+            out["same_answer_without_login"].append(row)
+        elif same:
+            out["same_answer_for_others"].append({**row, "accounts": same})
+        if other and "none" not in same:
+            out["another_answer"].append({**row, "accounts": other})
+        if not same and not other and flow_id not in out["not_tested"]:
+            out["refused_for_all"] += 1
+    silent = [name for name in accounts if name not in accepted]
+    if silent:
+        out["never_accepted"] = f"{', '.join(silent)}: refused every time. Either everything is well protected or that login has ended; check it with a request of its own"
+    return {**out, "note": NOTE}

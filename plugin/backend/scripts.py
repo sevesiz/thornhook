@@ -17,7 +17,9 @@ import base64
 import hashlib
 import json
 import threading
+import re
 from typing import Any, Iterable, Mapping
+from urllib.parse import urlsplit
 
 from lanius_sdk import PluginApiError, PluginContext, ScanIssue
 
@@ -275,6 +277,35 @@ class Scripts:
             raise ScriptsError("no scripts captured for that host")
         return {"host": host.lower(), **self.context.storage.get(_key(host.lower()), _empty_summary())}
 
+    def unseen(self, host: str) -> dict[str, Any]:
+        """A host's summary for an agent: first what its scripts name and nobody has called."""
+        summary = self.host({"host": host})
+        called: set[str] = set()
+        cursor, anchor = None, None
+        for _ in range(50):
+            page = self.context.flows.page(limit=100, cursor=cursor, anchor=anchor, in_scope_only=False, body_limit=1)
+            anchor, cursor = page.get("anchor", anchor), page.get("next_cursor")
+            called |= {f"{str(i.get('method')).upper()} {_shape(str(i.get('path') or '/'))}" for i in page.get("items", []) if str(i.get("host")).lower() == summary["host"]}
+            if not page.get("has_more") or not cursor:
+                break
+        paths = {c.partition(" ")[2] for c in called}
+
+        def known(endpoint: str) -> bool:
+            method, _, path = endpoint.rpartition(" ")
+            if path.startswith(("http:", "https:", "//")):
+                parts = urlsplit(path)
+                if (parts.hostname or "") != summary["host"]:
+                    return False
+                path = parts.path or "/"
+            shape = _shape(path.partition("?")[0].partition("#")[0])
+            if method:
+                return f"{method} {shape}" in called
+            return shape in paths or (shape.endswith("/") and any(p.startswith(shape) for p in paths))
+
+        useful = {url: s for url, s in summary["scripts"].items() if s["secrets"] or s["sinks"] or s["source_map"] or s["endpoints"] > 1}
+        return {"host": summary["host"], "never_requested": [e for e in summary["endpoints"] if not known(e)],
+                **{k: v for k, v in summary.items() if k not in ("host", "scripts")}, "scripts": useful}
+
     def analyze_flow(self, event: Mapping[str, Any]) -> dict[str, Any]:
         flow_id = event.get("flow_id")
         if not isinstance(flow_id, str) or not flow_id:
@@ -314,6 +345,14 @@ class Scripts:
         return {"cleared": len(hosts)}
 
 
+_VARIABLE = re.compile(r"^(?:[:$].+|\{.*\}|.*\$\{.*\}.*|\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}|[0-9a-fA-F]{16,})$")
+
+
+def _shape(path: str) -> str:
+    """The path with changing parts alike, however a script or a request writes them."""
+    return "/".join("{}" if _VARIABLE.match(part) else part for part in path.split("/"))
+
+
 def start(context: PluginContext) -> list[Any]:
     scripts = Scripts(context)
     context.scanner.register_passive(
@@ -335,14 +374,16 @@ def start(context: PluginContext) -> list[Any]:
 
     def scripts_host(host: str) -> dict[str, Any]:
         """Endpoints, secrets (masked), DOM sinks, postMessage listeners, libraries and source maps found in one host's scripts."""
-        return scripts.host({"host": host})
+        return scripts.unseen(host)
 
     def scripts_analyze(flow_id: str) -> dict[str, Any]:
         """Analyze one captured script, page or source map in full."""
         return scripts.analyze_flow({"flow_id": flow_id})
 
     context.mcp.register_tool("scripts_hosts", scripts_hosts, description="Hosts whose captured scripts were reviewed.", read_only=True)
-    context.mcp.register_tool("scripts_host", scripts_host, description="What one host's scripts reveal.", read_only=True)
+    context.mcp.register_tool("scripts_host", scripts_host, description=(
+        "What one host's scripts reveal. never_requested lists endpoints that the scripts name and the captured traffic never used: "
+        "often admin, old or half-finished functions, and the first place to look. Also secrets, DOM sinks, libraries, source maps."), read_only=True)
     context.mcp.register_tool("scripts_analyze", scripts_analyze, description="Analyze one captured script in full.", read_only=True)
     return []
 

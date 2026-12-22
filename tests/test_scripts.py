@@ -213,3 +213,25 @@ def test_a_password_next_to_its_user_name(text: str, found: bool) -> None:
     result = [s for s in sa.find_secrets(text) if s["kind"] == "Hard-coded login"]
     assert bool(result) is found
     assert not any("IamUsedForQa" in json.dumps(s) or "hunter22x" in json.dumps(s) for s in result)
+
+
+def test_endpoints_written_with_their_method() -> None:
+    found = sa.find_endpoints('{me:"GET /api/v2/me",end:"DELETE /api/v2/sessions/:id",say:"GET lost",p:"/plain"}')
+    assert found == ["GET /api/v2/me", "DELETE /api/v2/sessions/:id", "/plain"]
+
+
+def test_endpoints_nobody_called_come_first(host) -> None:
+    from types import SimpleNamespace
+
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    tool = next(i for k, i in host.registry._items["mcp_tools"].items() if k.endswith("scripts_host"))
+    _passive(host)({"url": "https://app.test/a.js", "scheme": "https", "host": "app.test", "port": 443, "path": "/a.js",
+                    "response_headers": [["Content-Type", "application/javascript"]],
+                    "response_body": 'a={x:"GET /api/jobs/:id",y:"DELETE /api/jobs/:id",z:"/api/people",w:"/api/admin/${id}",v:"https://app.test/api/people?a=1"}'})
+    for number, path in enumerate(("/api/jobs/12", "/api/people")):
+        host.store.upsert(FlowRecord(id=str(number), method="GET", scheme="https", host="app.test", port=443, path=path, started_at=1.0, status_code=200))
+    out = tool.handler.callback(host="app.test")
+    assert out["never_requested"] == ["DELETE /api/jobs/:id", "/api/admin/${id}"]
+    assert len(out["endpoints"]) == 5

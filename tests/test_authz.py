@@ -253,3 +253,69 @@ def test_module_registers_in_the_real_host(host) -> None:
     assert f"{PLUGIN_ID}.authz-report" in {c["id"] for c in listed["active_scanners"]}
     assert f"{PLUGIN_ID}.authz_results" in {t["id"] for t in listed["mcp_tools"]}
     assert any(type(item).__name__ == "_Addon" for item in host.addons.items)
+
+
+# --- for agents: several accounts at once -----------------------------------------------------
+
+def test_comparing_accounts_from_captured_requests() -> None:
+    from types import SimpleNamespace
+
+    def flow(cookie: str, path: str = "/orders/1", port: int = 80) -> dict[str, Any]:
+        return {"method": "GET", "scheme": "http", "host": "app.test", "port": port, "path": path, "status_code": 200,
+                "request_headers": [["Host", "app.test"], ["Cookie", cookie]], "response_headers": [],
+                "response_body_base64": base64.b64encode(b"order of alice").decode()}
+
+    stored = {"a": flow("s=alice"), "b": flow("s=bob"), "a2": flow("s=alice", "/orders/2"), "far": flow("s=bob", port=81)}
+    sent = []
+
+    async def send(method: str, url: str, headers: Any, _body: bytes, _version: str) -> Any:
+        sent.append((url, dict(headers).get("Cookie")))
+        ok = dict(headers).get("Cookie") == "s=bob" and url.endswith("/1")
+        return (200, [], b"order of alice", "n") if ok else (403, [], b"no", "n")
+
+    context = SimpleNamespace(flows=SimpleNamespace(get=lambda flow_id, **_: stored[flow_id]))
+    authz = authz_module.Authz(context, FREE, send)
+    out = asyncio.run(authz.compare(["a", "a2"], {"bob": "b"}))
+    assert [(r["flow_id"], r["accounts"]) for r in out["same_answer_for_others"]] == [("a", {"bob": "n"})]
+    assert out["refused_for_all"] == 1 and len(sent) == 4
+    with pytest.raises(authz_module.AuthzError, match="same host"):
+        asyncio.run(authz.compare(["a"], {"bob": "far"}))
+
+
+def test_requests_for_an_agent_are_counted_by_the_other_plugin() -> None:
+    from types import SimpleNamespace
+
+    from th_authz_backend import common_pace as pace
+
+    counted: list[int] = []
+
+    class Gate:
+        def charge(self, _url: str, count: int) -> None:
+            if len(counted) == 2:
+                raise pace.RateError("the budget is used up")
+            counted.append(count)
+
+    gate = Gate()
+    pace._peers().agent_gate = __import__("weakref").WeakMethod(gate.charge)
+    pacer = pace.Pacer(lambda: 50)
+
+    async def answer() -> Any:
+        return 200, []
+
+    async def run() -> None:
+        await pacer.send(answer)  # started by the person: not counted
+        assert counted == []
+        pace.BY_AGENT.set(True)
+        await pacer.send(answer)
+        await pacer.send(answer)
+        with pytest.raises(pace.RateError, match="used up"):
+            await pacer.send(answer)
+        nonlocal gate
+        del gate  # the plugin was disabled
+        await pacer.send(answer)
+
+    try:
+        asyncio.run(run())
+        assert counted == [1, 1]
+    finally:
+        pace._peers().agent_gate = None
