@@ -198,3 +198,18 @@ def test_mcp_tools_are_registered(host) -> None:
     host.enable(PLUGIN_ID)
     names = {tool["id"] for tool in host.registry.list()["mcp_tools"]}
     assert {f"{PLUGIN_ID}.scripts_hosts", f"{PLUGIN_ID}.scripts_host", f"{PLUGIN_ID}.scripts_analyze"} <= names
+
+
+@pytest.mark.parametrize(("text", "found"), [
+    ("oauth=!0;testingUsername=`qa@shop.test`;testingPassword=`IamUsedForQa`;x=1", True),
+    ('{"user": "deploy", "password": "hunter22x"}', True),
+    ("const username='admin'; const password='s3cretpw';", True),
+    ('{email:"Email",password:"Password"}', False),
+    ('{username:"Benutzername",password:"Kennwort"}', False),
+    ('{email:"you@example.com",password:"your-secret1"}', False),
+    ("username:`qa@shop.test`,password:`${env.PASS1}`", False),
+])
+def test_a_password_next_to_its_user_name(text: str, found: bool) -> None:
+    result = [s for s in sa.find_secrets(text) if s["kind"] == "Hard-coded login"]
+    assert bool(result) is found
+    assert not any("IamUsedForQa" in json.dumps(s) or "hunter22x" in json.dumps(s) for s in result)

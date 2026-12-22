@@ -41,6 +41,10 @@ SECRET_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str], str], ...] = (
 _GENERIC_SECRET = re.compile(
     r"""(?i)["']?\b(api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|password|passwd)\b["']?\s{0,3}[:=]\s{0,3}["']([^"'\s]{12,128})["']"""
 )
+# A password alone is mostly a label or a field name; next to its user name it is a login.
+_LOGIN_PAIR = re.compile(
+    r"""(?i)\b\w{0,30}(?:user(?:_?name)?|e_?mail|login)["']?\s{0,3}[:=]\s{0,3}(["'`])([^"'`\s]{3,100})\1\s{0,3}[,;]"""
+    r"""\s{0,9}(?:(?:var|let|const|this\.)\s{0,3})?["']?\w{0,30}(?:password|passwd|pwd)["']?\s{0,3}[:=]\s{0,3}(["'`])([^"'`\s]{6,100})\3""")
 _PLACEHOLDER = re.compile(r"(?i)^(?:x+|\*+|your|example|changeme|placeholder|undefined|null|true|false|test|sample|<|\$\{|\{\{|%s)")
 
 _ENDPOINT = re.compile(
@@ -153,6 +157,16 @@ def find_secrets(text: str) -> list[dict[str, Any]]:
             continue
         add(f"Hard-coded {match.group(1)}", "medium", "tentative",
             "Matched by name and randomness; confirm it is a real credential.", value, match.start(), match.end())
+    for match in _LOGIN_PAIR.finditer(text):
+        user, value = match.group(2), match.group(4)
+        if len(found) >= MAX_FINDINGS:
+            break
+        # Labels and translations: email:"Email",password:"Password".
+        real = re.fullmatch(r"[^@]+@[^@]+\.[a-z]{2,}", user, re.I) or (re.search(r"\d", value) and re.search(r"[A-Za-z]", value))
+        if value in raw or not real or _PLACEHOLDER.match(value) or re.search(r"(?i)passw|\$\{", value):
+            continue
+        add("Hard-coded login", "medium", "tentative", f"A password next to the user name {user}. Check that the login works and what it may do.",
+            value, match.start(4), match.end(4))
     # Longest first, so a value inside another is masked as part of the longer one.
     values = sorted(raw, key=len, reverse=True)
     for finding, start, end in found:
