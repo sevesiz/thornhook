@@ -15,6 +15,10 @@ then goes on at half the rate and recovers slowly. The refused request is sent
 again, because its answer says nothing about what was being tested.
 
 Requests from Lanius's own tools and the browser are not counted.
+
+Thornhook and Thornhook AI are separate plugins in one process. Each finds the
+other's pacer in PEERS and waits on the same one, so together they keep to
+one limit; Thornhook's setting decides when both are there.
 """
 
 from __future__ import annotations
@@ -22,13 +26,16 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import sys
 import time
+import types
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping, TypeVar
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 from lanius_sdk import PluginApiError, PluginContext, SettingDefinition
 
+MAIN_PLUGIN = "sevesiz.thornhook"
 RATE_KEY = "max_requests_per_second"
 JITTER_KEY = "request_jitter_percent"
 DEFAULT_RATE = 5.0
@@ -116,6 +123,14 @@ class Pacer:
         self._good = 0
         self._plain_503 = 0
 
+    def usable(self) -> bool:
+        """False once the plugin whose settings it reads has been disabled."""
+        try:
+            self._read()
+        except PluginApiError:
+            return False
+        return True
+
     async def rate(self) -> float:
         if time.monotonic() - self._read_at >= REREAD_SECONDS:
             # Project settings: read from the database, so not on the event loop.
@@ -192,14 +207,36 @@ class Pacer:
         return self.state()
 
 
+def _peers() -> Any:
+    """A place both plugins can reach: their own modules are private to each."""
+    return sys.modules.setdefault("_thornhook_peers", types.ModuleType("_thornhook_peers"))
+
+
 _pacers: WeakKeyDictionary[PluginContext, Pacer] = WeakKeyDictionary()
 
 
 def shared_pacer(context: PluginContext) -> Pacer:
     pacer = _pacers.get(context)
+    if getattr(context, "plugin_id", "") != MAIN_PLUGIN:
+        # Thornhook AI: Thornhook's pacer while that plugin runs, looked up every time.
+        main = getattr(_peers(), "pacer", None)
+        shared = main() if main is not None else None
+        if shared is not None and shared.usable():
+            return shared
     if pacer is None:
-        pacer = _pacers[context] = Pacer(
-            lambda: context.settings.get(RATE_KEY), lambda: context.settings.get(JITTER_KEY))
+        # Weak: a pacer that kept its context would never be freed from _pacers.
+        owner = ref(context)
+
+        def read(key: str) -> Any:
+            alive = owner()
+            if alive is None:
+                raise RateError("the plugin was disabled")
+            return alive.settings.get(key)
+
+        pacer = _pacers[context] = Pacer(lambda: read(RATE_KEY), lambda: read(JITTER_KEY))
+        if getattr(context, "plugin_id", "") == MAIN_PLUGIN:
+            # Weak: gone as soon as Thornhook is disabled or reloaded.
+            _peers().pacer = ref(pacer)
     return pacer
 
 
