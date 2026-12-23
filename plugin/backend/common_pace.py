@@ -65,6 +65,21 @@ def agent_limits(url: str = "", count: int = 0) -> None:
     if gate is not None:
         gate(url, count)
 
+
+def agent_room(needed: int, advice: str) -> None:
+    """Refuse, before anything is sent, what does not fit into the share of an
+    agent's budget that Thornhook AI, when it is there, leaves for scans and comparisons."""
+    room = getattr(_peers(), "agent_room", None)
+    room = room() if room is not None else None
+    if room is not None:
+        must_fit(room(), needed, advice)
+
+
+def must_fit(left: int | None, needed: int, advice: str) -> None:
+    if left is not None and needed > left:
+        raise RateError(f"nothing sent: this takes up to {needed} requests, and {left} of the budget are left for scans and comparisons. {advice}")
+
+
 RATE_SETTING = SettingDefinition(
     RATE_KEY,
     "Maximum requests per second",

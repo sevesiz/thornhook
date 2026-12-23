@@ -300,3 +300,34 @@ async def test_a_sweep_answers_with_findings_only() -> None:
     assert (result["still_running"], result["nothing_found"], result["errors"], result["not_scanned"]) == (0, 3, [], {})
     with pytest.raises(checks_module.ChecksError, match="checks are"):
         await checks.sweep(["f1"], ["list"])
+
+
+def test_the_number_of_requests_is_known_before_a_scan() -> None:
+    everything = [c[0] for c in checks_module.CATALOGUE]
+    item = {"url": "http://app.test/api/orders/7?file=a.txt&n=2", "status": 200, "method": "GET"}
+    needed = checks_module.requests_needed(item, everything)
+    assert needed["check-header-injection"] == 3 * 5  # three segments, two values
+    assert needed["check-traversal"] == len(checks_module.TRAVERSAL_PAYLOADS) and needed["check-bypass"] == 0
+    assert 15 < checks_module.requests_needed({**item, "status": 403}, everything)["check-bypass"] <= 30
+    assert checks_module.requests_needed(item, ["check-cors"]) == {"check-cors": 4}
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_does_not_fit_sends_nothing() -> None:
+    import weakref
+
+    from th_checks_backend import common_pace as pace
+
+    class Gate:
+        def left(self) -> int:
+            return 5
+
+    gate = Gate()
+    checks, _, sent = make(lambda *_: (200, [], FRONT))
+    pace._peers().agent_room = weakref.WeakMethod(gate.left)
+    try:
+        with pytest.raises(pace.RateError, match="and 5 of the budget are left.*check-cors 4"):
+            await checks.sweep(["f1"], [])
+        assert not sent and not checks.runs
+    finally:
+        pace._peers().agent_room = None

@@ -276,6 +276,7 @@ def test_comparing_accounts_from_captured_requests() -> None:
     context = SimpleNamespace(flows=SimpleNamespace(get=lambda flow_id, **_: stored[flow_id]))
     authz = authz_module.Authz(context, FREE, send)
     out = asyncio.run(authz.compare(["a", "a2"], {"bob": "b"}))
+    assert out["requests_up_to"] == len(sent)
     assert [(r["flow_id"], r["accounts"]) for r in out["same_answer_for_others"]] == [("a", {"bob": "n"})]
     assert out["refused_for_all"] == 1 and len(sent) == 4
     with pytest.raises(authz_module.AuthzError, match="same host"):

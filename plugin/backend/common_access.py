@@ -32,6 +32,17 @@ def login_of(flow: Mapping[str, Any]) -> list[list[str]]:
     return headers
 
 
+def _own(item: Mapping[str, Any]) -> list[str]:
+    return sorted(str(h[1]) for h in item["headers"] if str(h[0]).lower() in CREDENTIALS)
+
+
+def requests_needed(items: Sequence[Mapping[str, Any]], accounts: Mapping[str, list[list[str]]]) -> int:
+    """How many requests compare_access sends for these."""
+    logins = [sorted(str(h[1]) for h in login) for login in accounts.values()]
+    return sum(1 + sum(login != _own(item) for login in logins)
+               for item in items if item["method"] in METHODS and item["status"] and item["status"] < 300)
+
+
 async def compare_access(
     items: Sequence[Mapping[str, Any]], accounts: Mapping[str, list[list[str]]],
     send: Callable[[Mapping[str, Any], list[list[str]], str], Awaitable[tuple[Any, bytes, Any]]], seconds: float,
@@ -53,7 +64,7 @@ async def compare_access(
             out["not_finished"].append(flow_id)
             continue
         plain = [list(h) for h in item["headers"] if str(h[0]).lower() not in CREDENTIALS]
-        own = sorted(str(h[1]) for h in item["headers"] if str(h[0]).lower() in CREDENTIALS)
+        own = _own(item)
         same, other = {}, {}
         for name, login in {"none": [], **accounts}.items():
             if login and sorted(str(h[1]) for h in login) == own:

@@ -20,7 +20,7 @@ import secrets
 import time
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
@@ -44,7 +44,7 @@ from .checks_logic import (
     takes_a_file,
     with_path,
 )
-from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
+from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, shared_pacer
 from .common_replay import REFUSED, ended_login, replay_send, stored_request, with_cache_buster
 from .spec import ModuleSpec
 
@@ -69,6 +69,21 @@ def usable(scan: ActiveScanContext, answers: list[Any]) -> None:
     """Refuse to call an input clean when no probe got past the login."""
     if answers and all(a in REFUSED for a in answers) and scan.request.get("status_code") not in REFUSED:
         raise LoginEnded(f"every probe was refused ({answers[0]}): the login of the captured request does not work any more")
+
+
+def requests_needed(item: Mapping[str, Any], checks: list[str]) -> dict[str, int]:
+    """The most each check sends for a captured GET request, without repeats for a busy server."""
+    parts = urlsplit(item["url"])
+    segments = [s for s in parts.path.split("/") if s]
+    points = [*parse_qsl(parts.query, keep_blank_values=True), *((str(i), s) for i, s in enumerate(segments, 1))]
+    most = {
+        "check-cors": len(cors_origins(parts.hostname or "")),
+        "check-host": len(HOST_HEADERS),
+        "check-bypass": 3 + len(URL_HEADERS) + len(IP_HEADERS) + len(bypass_paths(parts.path or "/")) if item["status"] in (401, 403) else 0,
+        "check-traversal": len(TRAVERSAL_PAYLOADS) * sum(takes_a_file(name, value) for name, value in points),
+        "check-header-injection": len(split_payloads("", "X")) * len(points),
+    }
+    return {check: most[check] for check in checks}
 
 
 class Checks:
@@ -324,13 +339,27 @@ class Checks:
             raise ChecksError(f"checks are {', '.join(known)}; leave the list empty for all")
         skipped: dict[str, str] = {}
         BY_AGENT.set(True)
+        wanted = checks or known
+        needed = dict.fromkeys(wanted, 0)
+        logins = 0  # each captured login is tried once first
+        for flow_id in dict.fromkeys(flow_ids):
+            try:
+                item = stored_request(self.context.flows.get(flow_id, in_scope_only=False), flow_id)
+            except PluginApiError:
+                continue  # reported below
+            if item["method"] in READ_METHODS:
+                logins += 1
+                for check, count in requests_needed(item, wanted).items():
+                    needed[check] += count
+        total = logins + sum(needed.values())
+        agent_room(total, f"By check: {', '.join(f'{c} {n}' for c, n in needed.items() if n)}. Give fewer flow_ids, one for each kind of endpoint, or fewer checks_to_run.")
         for flow_id in dict.fromkeys(flow_ids):
             try:
                 agent_limits(str(self.describe({"flow_id": flow_id})["url"]))
                 await self.begin({"flow_id": flow_id, "checks": checks or known})
             except PluginApiError as exc:
                 skipped[flow_id] = str(exc)
-        return {**await self.outcome(MCP_WAIT, set(flow_ids)), "not_scanned": skipped}
+        return {**await self.outcome(MCP_WAIT, set(flow_ids)), "not_scanned": skipped, "requests_up_to": total}
 
     async def outcome(self, wait: float, flow_ids: set[str] | None = None) -> dict[str, Any]:
         def runs() -> list[dict[str, Any]]:
@@ -389,7 +418,7 @@ def start(context: PluginContext) -> list[Any]:
     context.mcp.register_tool("checks_start", checks_start, description=(
         f"Scan up to {MAX_AT_ONCE} captured GET requests in one call and get the findings: CORS trust, host header override, 401/403 bypass, "
         "path traversal, response header injection. Give one flow_id for each endpoint that takes input, answers with user data or was refused. "
-        "Leave checks_to_run out for all. A request whose login has ended is reported, not scanned."))
+        "Leave checks_to_run out for all; that takes about 10 requests for each flow_id and 3 more for each path segment and query value. A request whose login has ended is reported, not scanned."))
     context.mcp.register_tool("checks_status", checks_status, description="Progress of Thornhook scanner checks.", read_only=True)
     return []
 

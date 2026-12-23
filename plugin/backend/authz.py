@@ -35,8 +35,8 @@ from .authz_compare import (
     validate_profile,
     verdict,
 )
-from .common_access import compare_access, login_of
-from .common_pace import BY_AGENT, Pacer, agent_limits, shared_pacer
+from .common_access import compare_access, login_of, requests_needed
+from .common_pace import BY_AGENT, Pacer, agent_limits, agent_room, shared_pacer
 from .common_replay import replay_send as common_send, stored_request
 from .spec import ModuleSpec
 
@@ -269,12 +269,14 @@ class Authz:
             raise AuthzError("all requests and accounts must be of the same host: a login is not sent anywhere else")
         for item in items:
             agent_limits(item["url"])
+        needed = requests_needed(items, logins)
+        agent_room(needed, f"Give fewer flow_ids (each takes up to {len(logins) + 1}) or fewer accounts.")
 
         async def send(item: Mapping[str, Any], headers: list[list[str]], _account: str) -> tuple[Any, bytes, Any]:
             status, _, body, new_id = await self.pacer.send(lambda: self.send(item["method"], item["url"], headers, item["body"], item["http_version"]))
             return status, body, new_id
 
-        return await compare_access(items, logins, send, MCP_SECONDS)
+        return {**await compare_access(items, logins, send, MCP_SECONDS), "requests_up_to": needed}
 
     def _check_method(self, item: Mapping[str, Any]) -> None:
         if item["method"] not in SAFE_METHODS and not self.config()["unsafe_methods"]:
