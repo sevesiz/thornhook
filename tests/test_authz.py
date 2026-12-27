@@ -406,3 +406,134 @@ def test_a_detector_that_can_hang_or_is_too_long_is_refused() -> None:
     context = Context()
     context.storage.set("authz.config", {"detector": r"(\w+\s?)*;"})  # saved by an older version
     assert authz_module.Authz(context, FREE, send=server({})[0]).config()["detector"] == ""
+
+
+# --- verdicts that were wrong ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("original", "answer", "expected"), [
+    ((302, b"", "/dashboard"), (302, b"", "/welcome"), "unclear"),       # sent somewhere else
+    ((302, b"", "/dashboard"), (302, b"", "/dashboard"), "bypassed"),
+    ((200, b"", ""), (200, b"", ""), "unclear"),                         # nothing to compare
+    ((200, "잔액 홍길동 천원".encode(), ""), (200, "잔액 김철수 만원".encode(), ""), "unclear"),
+    ((200, b'{"id": 7}', ""), (200, b'{"id": 8}', ""), "unclear"),
+    ((200, b"page", ""), (302, b"", "/authors/7"), "unclear"),           # not a login page
+    ((200, b"page", ""), (302, b"", "https://id.test/oauth2/start"), "enforced"),
+    ((200, b"page", ""), (302, b"", "/auth?next=x"), "enforced"),
+    ((200, b"page", ""), (502, b"bad gateway", ""), "unclear"),          # says nothing about access
+    ((200, b"page", ""), (503, b"busy", ""), "unclear"),
+])
+def test_verdicts_that_were_wrong(original: Any, answer: Any, expected: str) -> None:
+    status, body, location = answer
+    assert compare.verdict(original[0], original[1], status, body, location, original_location=original[2])[0] == expected
+
+
+def test_a_change_accepted_without_a_body_is_still_access() -> None:
+    assert compare.verdict(204, b"", 204, b"", method="DELETE")[0] == "bypassed"
+    assert compare.verdict(204, b"", 204, b"", method="OPTIONS")[0] == "unclear"
+
+
+def test_another_login_replaces_the_whole_login() -> None:
+    headers = [["Cookie", "s=alice"], ["Authorization", "Bearer alice"], ["X-Api-Key", "the app's"], ["Accept", "*/*"]]
+    bob = compare.validate_profile({"id": "bob", "name": "Bob", "set": [["Cookie", "s=bob"]]})
+    assert compare.apply_profile(headers, bob) == [["X-Api-Key", "the app's"], ["Accept", "*/*"], ["Cookie", "s=bob"]]
+    other = compare.validate_profile({"id": "x", "name": "X", "set": [["X-Role", "admin"]]})
+    assert ["Cookie", "s=alice"] in compare.apply_profile(headers, other)
+
+
+@pytest.mark.asyncio
+async def test_requests_are_tested_again_after_a_change_or_a_failure() -> None:
+    answers: list[Any] = [(200, b"page")]
+
+    async def send(*_: Any) -> Any:
+        if answers[0] is None:
+            raise TimeoutError
+        return answers[0][0], [], answers[0][1], "f"
+
+    context = Context()
+    authz = authz_module.Authz(context, FREE, send=send)
+    profile = {"id": "bob", "name": "Bob", "set": [["Cookie", "s=bob"]]}
+    authz.save_config({"hosts": ["app.test"], "anonymous": False, "profiles": [profile], "running": True})
+
+    async def visits() -> int:
+        authz.response(_flow())
+        await asyncio.wait_for(authz.queue.join(), 5)
+        return authz.stats["tested"]
+
+    assert [await visits(), await visits()] == [1, 1]
+    authz.save_config({"profiles": [{**profile, "set": [["Cookie", "s=bob2"]]}]})
+    assert [await visits(), await visits()] == [2, 2]
+    authz.save_config({"detector": "denied"})
+    assert await visits() == 3
+    authz.save_config({"detector": ""})
+    answers[0] = None
+    authz.save_config({"profiles": [{**profile, "set": [["Cookie", "s=bob3"]]}]})
+    assert [await visits(), await visits()] == [4, 5]  # it failed: tried again
+    for task in context.tasks.created:
+        task.cancel()
+
+
+def test_two_headers_with_one_name_keep_their_values() -> None:
+    authz = authz_module.Authz(Context(), FREE, send=server({})[0])
+    values = [["Cookie", "first=0123456789abcdef"], ["Cookie", "second=fedcba9876543210"]]
+    authz.save_config({"hosts": ["app.test"], "profiles": [{"id": "bob", "name": "Bob", "set": values}]})
+    authz.save_config({"profiles": authz.state({})["profiles"]})
+    assert authz.profile_values({"id": "bob"})["set"] == values
+
+
+def test_results_never_outgrow_the_storage() -> None:
+    import json
+
+    class Limited(Storage):
+        def set(self, key: str, value: Any, **_: Any) -> None:
+            if len(json.dumps(value)) > 1024 * 1024:
+                raise ValueError("too large")
+            super().set(key, value)
+
+    context = Context()
+    context.storage = Limited()
+    authz = authz_module.Authz(context, FREE, send=server({})[0])
+    context.storage.values["authz.results"] = [{"n": n, "results": [], "url": "x" * 4000} for n in range(255)]
+    for n in range(255, 260):
+        authz._record({"n": n, "results": [], "url": "x" * 4000})
+    kept = [r["n"] for r in context.storage.values["authz.results"]]
+    assert kept[-1] == 259 and len(kept) > 150
+
+
+def test_comparing_accounts_does_not_call_a_broken_server_a_refusal() -> None:
+    from th_authz_backend.common_access import compare_access
+
+    item = {"flow_id": "a", "method": "GET", "url": "http://a.test/x", "status": 200, "response": b"page", "headers": [["Cookie", "s=alice"]]}
+    for status in (None, 500, 502):
+        async def send(_item: Any, _headers: Any, _name: str) -> Any:
+            return status, b"", None
+
+        out = asyncio.run(compare_access([item], {"bob": [["Cookie", "s=bob"]]}, send, 5))
+        assert out["refused_for_all"] == 0 and "a" in out["not_tested"] and "never_accepted" not in out
+
+
+def test_an_open_answer_is_reported_even_if_another_account_got_none() -> None:
+    from th_authz_backend.common_access import compare_access
+
+    item = {"flow_id": "a", "method": "GET", "url": "http://a.test/x", "status": 200, "response": b"page", "headers": [["Cookie", "s=alice"]]}
+
+    async def send(_item: Any, _headers: Any, name: str) -> Any:
+        return {"none": (401, b"", "1"), "bob": (None, b"", None), "eve": (200, b"page", "3")}[name]
+
+    out = asyncio.run(compare_access([item], {"bob": [["Cookie", "s=bob"]], "eve": [["Cookie", "s=eve"]]}, send, 5))
+    assert out["same_answer_for_others"][0]["accounts"] == {"eve": "3"}
+    assert "bob" in out["not_tested"]["a"]
+
+
+def test_empty_answers_and_an_account_called_none_are_not_compared() -> None:
+    from lanius_sdk import PluginApiError
+    from th_authz_backend.common_access import compare_access
+
+    item = {"flow_id": "h", "method": "HEAD", "url": "http://a.test/x", "status": 200, "response": b"", "headers": [["Cookie", "s=alice"]]}
+
+    async def send(*_: Any) -> Any:
+        return 200, b"", "n"
+
+    out = asyncio.run(compare_access([item], {"bob": [["Cookie", "s=bob"]]}, send, 5))
+    assert out["same_answer_without_login"] == [] and "no body" in out["not_tested"]["h"]
+    with pytest.raises(PluginApiError, match="none"):
+        asyncio.run(compare_access([item], {"none": [["Cookie", "s=bob"]]}, send, 5))

@@ -16,7 +16,7 @@ function fail(reason) {
 }
 
 function showRuns(runs) {
-  const finished = (run) => run.error !== null || run.done >= run.total;
+  const finished = (run) => run.over || run.done >= run.total;
   $('ch-runs').replaceChildren(runs.length ? element('table', { className: 'grid' },
     element('thead', {}, element('tr', {}, ...['Check', 'Request', 'State', 'Found'].map((h) => element('th', { textContent: h })))),
     element('tbody', {}, ...runs.map((run) => element('tr', {},

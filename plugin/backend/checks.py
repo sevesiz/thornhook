@@ -46,7 +46,7 @@ from .checks_logic import (
 )
 from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, shared_pacer
-from .common_replay import REFUSED, ended_login, replay_send, stored_request, with_cache_buster
+from .common_replay import GATEWAY, REFUSED, ended_login, replay_send, stored_request, unanswered, with_cache_buster
 from .spec import ModuleSpec
 
 READ_METHODS = ("GET", "HEAD")
@@ -66,10 +66,20 @@ class LoginEnded(ChecksError):
     pass
 
 
-def usable(scan: ActiveScanContext, answers: list[Any]) -> None:
-    """Refuse to call an input clean when no probe got past the login."""
-    if answers and all(a in REFUSED for a in answers) and scan.request.get("status_code") not in REFUSED:
+def usable(before: int | None, answers: list[Any], worst: int = GATEWAY) -> None:
+    """Refuse to call something clean when no probe reached the application or got past the login."""
+    if answers and all(a in REFUSED for a in answers) and before not in REFUSED:
         raise LoginEnded(f"every probe was refused ({answers[0]}): the login of the captured request does not work any more")
+    if answers and all(a is not None and 300 <= a < 400 for a in answers) and before and before < 300:
+        raise LoginEnded(f"every probe was redirected ({answers[0]}): the login of the captured request may have ended")
+    reason = unanswered(answers, before, worst)
+    if reason:
+        raise ChecksError(reason)
+
+
+def running(run: Mapping[str, Any]) -> bool:
+    """Whether results can still come in; an error on one input does not end a run."""
+    return not run.get("over") and run["done"] < run["total"]
 
 
 def requests_needed(item: Mapping[str, Any], checks: list[str]) -> dict[str, int]:
@@ -120,10 +130,14 @@ class Checks:
             BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
             try:
                 issues = await handler(scan)
-            except (Throttled, PluginApiError) as exc:
+            except asyncio.CancelledError:
+                if entry is not None:
+                    entry.update(error="the scan was stopped", over=True)
+                raise
+            except (Throttled, PluginApiError, OSError) as exc:  # OSError: also a timeout
                 # Not the check's fault: raising would make Lanius suspend it after a few.
                 if entry is not None:
-                    entry["error"] = str(exc)
+                    entry["error"] = str(exc) or "not tested: no answer in time"
                 self.context.log.warning("%s stopped: %s", check_id, exc)
                 return []
             except Exception as exc:
@@ -146,13 +160,16 @@ class Checks:
         if item is None:
             return []
         trusted = []
+        answers = []
         for origin, who in cors_origins(urlsplit(item["url"]).hostname or ""):
-            _, headers, _, _ = await self._probe(item, headers=replace_header(item["headers"], "Origin", origin))
+            status, headers, _, _ = await self._probe(item, headers=replace_header(item["headers"], "Origin", origin))
+            answers.append(status)
             if cors_trusts(origin, headers):
                 trusted.append((origin, who))
                 if origin == f"https://{CANARY_DOMAIN}":
                     break  # any origin is trusted: the narrower ones add nothing
         if not trusted:
+            usable(item["status"], answers, 500)
             return []
         return [ScanIssue(
             title="CORS lets other sites read responses with the user's credentials",
@@ -169,10 +186,12 @@ class Checks:
         item = self._request(scan)
         if item is None:
             return []
+        answers = []
         for name in HOST_HEADERS:
             canary = f"th{secrets.token_hex(4)}.{CANARY_DOMAIN}"
             status, headers, body, _ = await self._probe(
                 item, headers=replace_header(item["headers"], name, host_value(name, canary)))
+            answers.append(status)
             where = host_reflection(canary, headers, body)
             if where is None:
                 continue
@@ -188,6 +207,7 @@ class Checks:
                 evidence={"url": item["url"], "header": name, "reflected_in": where, "cacheable": shared},
                 fingerprint=f"thornhook:host:{urlsplit(item['url'])._replace(query='').geturl()}",
             )]
+        usable(item["status"], answers, 500)
         return []
 
     async def access_bypass(self, scan: ActiveScanContext) -> list[ScanIssue]:
@@ -195,6 +215,7 @@ class Checks:
         if item is None or item["status"] not in (401, 403):
             return []
         status, _, refused, _ = await self._probe(item)
+        usable(item["status"], [status], 500)
         if status not in (401, 403):
             return []  # not refused any more: nothing to get around
         parts = urlsplit(item["url"])
@@ -213,21 +234,28 @@ class Checks:
         # What the site answers for a page that does not exist, and for its
         # front page: getting either of those is not getting in.
         missing_path = f"{path.rstrip('/').rpartition('/')[0]}/th{secrets.token_hex(6)}"
-        _, _, missing, _ = await self._probe(item, url=with_path(item["url"], missing_path))
+        no_page, _, missing, _ = await self._probe(item, url=with_path(item["url"], missing_path))
         front_url = with_path(item["url"], "/")
-        _, _, front, _ = await self._probe(item, url=front_url)
+        no_front, _, front, _ = await self._probe(item, url=front_url)
+        if no_page is None or no_front is None:
+            raise ChecksError("not tested: no answer for the pages the others are compared with")
+        answers = []
         for name in URL_HEADERS:
             status, _, body, _ = await self._probe(item, url=front_url, headers=replace_header(item["headers"], name, path))
+            answers.append(status)
             if opened(status, body, refused, (missing, front)):
                 return found(f"asking for / with {name}: {path}", status, {"header": name})
         for name in IP_HEADERS:
             status, _, body, _ = await self._probe(item, headers=replace_header(item["headers"], name, "127.0.0.1"))
+            answers.append(status)
             if opened(status, body, refused, (missing, front)):
                 return found(f"the same request with {name}: 127.0.0.1", status, {"header": name})
         for variant in bypass_paths(path):
             status, _, body, _ = await self._probe(item, url=with_path(item["url"], variant))
+            answers.append(status)
             if opened(status, body, refused, (missing, front)):
                 return found(f"the path {variant}", status, {"path": variant})
+        usable(item["status"], answers)
         return []
 
     # -- insertion point checks, sent by the scan job ------------------------------------------
@@ -249,7 +277,7 @@ class Checks:
                     remediation="Map the value to a fixed list of files, or resolve the path and check that it stays in the intended directory.",
                     parameter=point.name, evidence={"payload": payload, "file": leaked},
                 )]
-        usable(scan, answers)
+        usable(scan.request.get("status_code"), answers)
         return []
 
     async def header_injection(self, scan: ActiveScanContext) -> list[ScanIssue]:
@@ -269,7 +297,7 @@ class Checks:
                     remediation="Reject or encode CR and LF before a value is written into a response header.",
                     parameter=point.name, evidence={"payload": payload.encode("unicode_escape").decode()},
                 )]
-        usable(scan, answers)
+        usable(scan.request.get("status_code"), answers)
         return []
 
     # -- actions ---------------------------------------------------------------------------------
@@ -313,8 +341,8 @@ class Checks:
             raise LoginEnded(problem)
         for check_id in wanted:
             key = (check_id, flow_id)
-            running = self.runs.get(key)
-            if running is not None and running["error"] is None and running["done"] < running["total"]:
+            before = self.runs.get(key)
+            if before is not None and running(before):
                 continue
             # Listed before the job starts: it can finish before start() returns.
             entry = {"check": check_id, "title": known[check_id][1], "flow_id": flow_id, "url": about["url"],
@@ -326,7 +354,7 @@ class Checks:
                     check_id, flow_id, concurrency=2, requests_per_second=await self.pacer.rate())
                 entry["total"] = int(job.get("total") or 1)
             except Exception as exc:  # no insertion points, out of scope, scanner off
-                entry["error"] = str(exc) or type(exc).__name__
+                entry.update(error=str(exc) or type(exc).__name__, over=True)
         while len(self.runs) > MAX_RUNS:
             self.runs.popitem(last=False)
         return self.status({})
@@ -366,12 +394,18 @@ class Checks:
         total = sum(each.values())
         agent_room(total, f"By check: {', '.join(f'{c} {n}' for c, n in needed.items() if n)}. "
                           f"By flow_id: {', '.join(f'{f} {n}' for f, n in each.items())}. Leave some out, or give fewer checks_to_run.")
+        busy = ""
         for flow_id in each:
+            if busy:
+                skipped[flow_id] = busy
+                continue
             try:
                 agent_limits(str(self.describe({"flow_id": flow_id})["url"]))
                 await self.begin({"flow_id": flow_id, "checks": checks or known})
             except PluginApiError as exc:
                 skipped[flow_id] = str(exc)
+            except Throttled as exc:  # what was started is still reported
+                skipped[flow_id] = busy = str(exc)
         return {**await self.outcome(MCP_WAIT, set(flow_ids)), "not_scanned": skipped, "requests_up_to": total}
 
     async def outcome(self, wait: float, flow_ids: set[str] | None = None) -> dict[str, Any]:
@@ -379,12 +413,12 @@ class Checks:
             return [r for r in self.runs.values() if flow_ids is None or r["flow_id"] in flow_ids]
 
         end = time.monotonic() + wait
-        while time.monotonic() < end and any(r["error"] is None and r["done"] < r["total"] for r in runs()):
+        while time.monotonic() < end and any(running(r) for r in runs()):
             await asyncio.sleep(0.2)
         clean = [r for r in runs() if not r["error"] and r["done"] >= r["total"] and not r["issues"]]
         return {
             "found": [{k: r[k] for k in ("check", "url", "flow_id", "issues")} for r in runs() if r["issues"]],
-            "still_running": sum(r["error"] is None and r["done"] < r["total"] for r in runs()),
+            "still_running": sum(running(r) for r in runs()),
             "nothing_found": len(clean),
             "errors": [{"check": r["check"], "url": r["url"], "error": r["error"]} for r in runs()
                        if r["error"] and "insertion point" not in r["error"].lower()],

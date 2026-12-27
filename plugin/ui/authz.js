@@ -4,6 +4,7 @@ const { invoke } = window.Thornhook;
 const $ = (id) => document.getElementById(id);
 let state = null;
 let timer = null;
+let edited = false; // settings typed but not saved yet: a refresh leaves them alone
 
 function element(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -21,10 +22,12 @@ function lines(id) {
 
 function showState(next) {
   state = next;
-  $('az-hosts').value = state.hosts.join('\n');
-  $('az-detector').value = state.detector;
-  $('az-anon').checked = state.anonymous;
-  $('az-unsafe').checked = state.unsafe_methods;
+  if (!edited) {
+    $('az-hosts').value = state.hosts.join('\n');
+    $('az-detector').value = state.detector;
+    $('az-anon').checked = state.anonymous;
+    $('az-unsafe').checked = state.unsafe_methods;
+  }
   $('az-run').textContent = state.running ? 'Stop' : 'Start';
   const s = state.stats;
   $('az-stats').textContent = `${state.running ? 'Running' : 'Stopped'}: ${s.tested} tested, ${s.waiting} waiting, ${s.skipped} skipped, ${s.dropped} dropped (queue full)`;
@@ -43,6 +46,22 @@ async function save(patch) {
   fail(null);
   try {
     showState(await invoke('authz-save', patch));
+  } catch (reason) {
+    fail(reason);
+  }
+}
+
+const settings = () => ({
+  hosts: lines('az-hosts'), detector: $('az-detector').value, anonymous: $('az-anon').checked, unsafe_methods: $('az-unsafe').checked,
+});
+
+async function saveSettings(patch = {}) {
+  const sent = settings();
+  fail(null);
+  try {
+    const next = await invoke('authz-save', { ...sent, ...patch });
+    edited = JSON.stringify(settings()) !== JSON.stringify(sent); // typed on while it was saved
+    showState(next);
   } catch (reason) {
     fail(reason);
   }
@@ -113,10 +132,10 @@ async function refresh() {
   }
 }
 
-$('az-save').addEventListener('click', () => save({
-  hosts: lines('az-hosts'), detector: $('az-detector').value, anonymous: $('az-anon').checked, unsafe_methods: $('az-unsafe').checked,
-}));
-$('az-run').addEventListener('click', () => save({ running: !state?.running }));
+for (const id of ['az-hosts', 'az-detector', 'az-anon', 'az-unsafe']) $(id).addEventListener('input', () => { edited = true; });
+$('az-save').addEventListener('click', () => saveSettings());
+// Starting uses the settings on the screen, saved or not.
+$('az-run').addEventListener('click', () => (state?.running || !state ? save({ running: !state?.running }) : saveSettings({ running: true })));
 $('az-padd').addEventListener('click', () => {
   let profile;
   try {
@@ -144,7 +163,12 @@ $('az-clear').addEventListener('click', async () => {
   clearTimeout(armed);
   armed = null;
   button.textContent = 'Clear results';
-  await invoke('authz-clear');
+  try {
+    await invoke('authz-clear');
+  } catch (reason) {
+    fail(reason);
+    return;
+  }
   await refresh();
 });
 

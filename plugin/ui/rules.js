@@ -18,7 +18,8 @@ function fail(reason) {
   $('ru-error').textContent = reason ? String(reason.message ?? reason) : '';
 }
 
-const finished = (attempt) => attempt.error !== null || attempt.done >= attempt.total;
+// An error on one input does not end the others.
+const finished = (attempt) => attempt.over || attempt.done >= attempt.total;
 
 function outcome(attempt) {
   if (!attempt) return element('td', {});
@@ -116,8 +117,14 @@ $('ru-save').addEventListener('click', async () => {
   }
 });
 $('ru-examples').addEventListener('click', async () => {
-  const text = $('ru-text').value.trimEnd();
-  $('ru-text').value = (text ? `${text}\n---\n` : '') + (await invoke('rules-examples')).text;
+  fail(null);
+  try {
+    const examples = (await invoke('rules-examples')).text;
+    const text = $('ru-text').value.trimEnd();
+    $('ru-text').value = (text ? `${text}\n---\n` : '') + examples;
+  } catch (reason) {
+    fail(reason);
+  }
 });
 $('ru-revert').addEventListener('click', () => {
   fail(null);

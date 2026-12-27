@@ -301,3 +301,82 @@ def test_one_stored_rule_that_is_now_refused_does_not_take_the_others_along() ->
     view = fresh.view({})
     assert [r["id"] for r in view["rules"]] == ["a"] and "hang" in view["refused"][0] and "(b)" in view["refused"][0]
     assert "id: b" in view["text"]
+
+
+# --- failures ----------------------------------------------------------------------------------------------
+
+SECOND = "---\nid: other\ntype: request\nseverity: low\nsend: [{path: /other}]\nmatch: {body: other}\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), rules_module.RulesError("no"), RuntimeError("odd")])
+async def test_a_later_failure_does_not_take_findings_along(error: Exception) -> None:
+    def server(path: str, _headers: Any) -> Any:
+        if path == "/other":
+            raise error
+        return (200, [], b"ref: refs/heads/main") if path == "/.git/HEAD" else (404, [], b"")
+
+    rules, _ = make(GIT + SECOND, server)
+    assert [i.evidence["rule"] for i in await rules.request_check(SCAN)] == ["git"]
+
+
+@pytest.mark.asyncio
+async def test_a_later_failure_on_an_input_keeps_findings_too() -> None:
+    text = "".join(f"---\nid: {i}\ntype: input\nseverity: low\npayloads: ['{i}']\nmatch: {{body: '^{i}$'}}\n" for i in ("one", "two"))
+    rules, _ = make(text)
+    point = _point("query", lambda p: p)
+    inner = point.send
+
+    async def send(payload: str) -> Any:
+        if payload == "two":
+            raise TimeoutError
+        return await inner(payload)
+
+    point.send = send
+    assert [i.evidence["rule"] for i in await rules.input_check(point)] == ["one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 502])
+async def test_trying_a_rule_on_a_dead_server_is_an_error(status: int | None) -> None:
+    rules, _ = make(GIT, lambda *_: (status, [], b""))
+
+    async def start(*_a: Any, **_k: Any) -> dict[str, Any]:
+        await rules.request_check(SCAN)
+        return {"total": 1}
+
+    rules.context.scanner = SimpleNamespace(start=start)
+    error = (await rules.attempt({"rule": "git", "flow_id": "f"}))["tries"]["git"]["error"]
+    assert error and ("no answer" in error or "502" in error)
+
+
+@pytest.mark.asyncio
+async def test_a_match_without_its_control_is_not_reported() -> None:
+    rules, _ = make(GIT.replace("'^ref: refs/'", "ref"), lambda path, _h: (None, [], b"") if "/th" in path else (200, [], b"ref"))
+    assert await rules.request_check(SCAN) == []
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_rule_does_not_block_the_next_one() -> None:
+    import asyncio
+
+    async def start(*_a: Any, **_k: Any) -> dict[str, Any]:
+        return {"total": 5}
+
+    hang = asyncio.Event()
+    rules, _ = make(GIT + SECOND, lambda *_: (404, [], b""))
+    rules.context.scanner = SimpleNamespace(start=start)
+
+    async def send(*_: Any) -> Any:
+        await hang.wait()
+
+    rules.send = send
+    rules.context.flows.get("f")["request_headers"] = []  # no login to try first
+    await rules.attempt({"rule": "git", "flow_id": "f"})
+    task = asyncio.create_task(rules.request_check(SCAN))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "stopped" in rules.progress({"flow_id": "f"})["tries"]["git"]["error"]
+    await rules.attempt({"rule": "other", "flow_id": "f"})

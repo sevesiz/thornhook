@@ -109,6 +109,14 @@ async def race(
 
 # --- HTTP/2: one packet ---------------------------------------------------------------------
 
+def _text(value: Any) -> str:
+    """A header as text; servers also send bytes that are not UTF-8."""
+    try:
+        return bytes(value).decode()
+    except UnicodeDecodeError:
+        return bytes(value).decode("latin-1")
+
+
 async def _race_h2(reader: Any, writer: Any, requests: Sequence[Prepared], timeout: float) -> list[Answer]:
     import h2.config
     import h2.connection
@@ -117,7 +125,7 @@ async def _race_h2(reader: Any, writer: Any, requests: Sequence[Prepared], timeo
     import h2.settings
 
     conn = h2.connection.H2Connection(h2.config.H2Configuration(
-        client_side=True, header_encoding="utf-8", validate_outbound_headers=False))
+        client_side=True, header_encoding=None, validate_outbound_headers=False))
     conn.initiate_connection()
     conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: MAX_BODY, h2.settings.SettingCodes.ENABLE_PUSH: 0})
     conn.increment_flow_control_window(16 * MAX_BODY)
@@ -148,7 +156,7 @@ async def _race_h2(reader: Any, writer: Any, requests: Sequence[Prepared], timeo
             elif answer is None:
                 continue
             elif isinstance(event, h2.events.ResponseReceived):
-                pairs = [(str(k), str(v)) for k, v in event.headers]
+                pairs = [(_text(k), _text(v)) for k, v in event.headers]
                 answer.status = int(next(v for k, v in pairs if k == ":status"))
                 answer.headers = [(k, v) for k, v in pairs if not k.startswith(":")]
             elif isinstance(event, h2.events.DataReceived):

@@ -190,7 +190,7 @@ def _point(kind: str, name: str, value: str, server: Any, before: str = ""):
     async def send(payload: str) -> dict[str, Any]:
         sent.append(payload)
         headers, body = server(payload)
-        return {"response_headers": headers, "response_body": body}
+        return {"status_code": 200, "response_headers": headers, "response_body": body}
 
     return SimpleNamespace(request={"flow_id": "f1", "response_body": before}, send=send,
                            insertion_point=SimpleNamespace(kind=kind, name=name, base_value=value)), sent
@@ -371,3 +371,114 @@ async def test_a_sweep_says_what_agents_cannot_scan_and_what_each_request_costs(
             await checks.sweep(["f1", "p1"], [])
     finally:
         pace._peers().agent_room = None
+
+
+# --- no answer is not a clean answer ------------------------------------------------------------------
+
+def _run(checks: Any, check_id: str, **changes: Any) -> dict[str, Any]:
+    checks.context.log = SimpleNamespace(warning=lambda *_a, **_k: None)
+    entry = checks.runs[(check_id, "f1")] = {"done": 0, "total": 1, "issues": [], "error": None, **changes}
+    return entry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 500, 502])
+@pytest.mark.parametrize("check", ["cors", "host_override", "access_bypass"])
+async def test_a_dead_server_is_not_reported_as_clean(check: str, status: int | None) -> None:
+    checks, scan, _ = make(lambda *_: (status, [], b""), status=403 if check == "access_bypass" else 200)
+    entry = _run(checks, check)
+    assert await checks.tracked(check, getattr(checks, check))(scan) == []
+    assert entry["error"] and ("no answer" in entry["error"] or str(status) in entry["error"])
+
+
+@pytest.mark.asyncio
+async def test_a_bypass_is_not_judged_without_its_controls() -> None:
+    # The page for a wrong path never came: whatever opens later cannot be told apart from it.
+    def server(path: str, headers: dict[str, str]):
+        if path == "/admin/panel":
+            return 403, [], REFUSED
+        return (None, [], b"") if path.startswith("/admin/th") else (200, [], ADMIN)
+
+    checks, scan, _ = make(server, status=403)
+    entry = _run(checks, "check-bypass")
+    assert await checks.tracked("check-bypass", checks.access_bypass)(scan) == []
+    assert "no answer" in entry["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "said"), [(None, "no answer"), (502, "502"), (302, "redirected"), (500, None), (404, None)])
+async def test_inputs_are_only_clean_when_the_server_answered(status: int | None, said: str | None) -> None:
+    checks = checks_module.Checks(SimpleNamespace(), FREE)
+    scan, _ = _point("query", "file", "a.txt", lambda p: ([], ""))
+    inner = scan.send
+
+    async def send(payload: str) -> Any:
+        return {**await inner(payload), "status_code": status}
+
+    scan.send, scan.request["status_code"] = send, 200
+    entry = _run(checks, "check-traversal")
+    assert await checks.tracked("check-traversal", checks.traversal)(scan) == []
+    assert (said in entry["error"]) if said else entry["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_scan_says_so_and_can_start_again() -> None:
+    import asyncio
+
+    async def hangs(*_: Any) -> Any:
+        await asyncio.sleep(60)
+
+    checks, scan, _ = make(lambda *_: (200, [], FRONT))
+    started = []
+
+    async def start(check_id: str, _flow_id: str, **_: Any) -> dict[str, Any]:
+        started.append(check_id)
+        return {"total": 5}
+
+    checks.context.scanner = SimpleNamespace(start=start)
+    checks.context.log = SimpleNamespace(warning=lambda *_a, **_k: None)
+    await checks.begin({"flow_id": "f1", "checks": ["check-cors"]})
+    task = asyncio.create_task(checks.tracked("check-cors", hangs)(scan))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (run,) = checks.status({})["runs"]
+    assert "stopped" in run["error"]
+    await checks.begin({"flow_id": "f1", "checks": ["check-cors"]})
+    assert started == ["check-cors"] * 2
+
+
+@pytest.mark.asyncio
+async def test_an_error_on_one_input_does_not_end_the_wait_for_the_others() -> None:
+    import asyncio
+
+    checks, _, _ = make(lambda *_: (200, [], FRONT))
+    entry = _run(checks, "check-traversal", check="check-traversal", url="u", flow_id="f1", total=2, done=1, error="one input failed")
+
+    async def finish() -> None:
+        await asyncio.sleep(0.3)
+        entry.update(done=2, issues=["Path traversal"])
+
+    task = asyncio.create_task(finish())
+    out = await checks.outcome(5, {"f1"})
+    await task
+    assert out["found"] and out["still_running"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_busy_server_ends_a_sweep_with_what_was_done() -> None:
+    from th_checks_backend.common_pace import Throttled
+
+    checks, _, _ = make(lambda *_: (200, [], FRONT))
+    begun = []
+
+    async def begin(event: Any) -> Any:
+        begun.append(event["flow_id"])
+        if event["flow_id"] == "b":
+            raise Throttled("the server answered 429")
+        return {}
+
+    checks.begin = begin
+    out = await checks.sweep(["a", "b", "c"], [])
+    assert begun == ["a", "b"] and "429" in out["not_scanned"]["b"] and "429" in out["not_scanned"]["c"]

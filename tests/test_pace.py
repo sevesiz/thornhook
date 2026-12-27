@@ -60,7 +60,7 @@ async def test_every_module_shares_one_rate() -> None:
 
     async def job_send(*_args: Any) -> dict[str, Any]:
         sent.append(("job", time.monotonic()))
-        return {"response_headers": [], "response_body": ""}
+        return {"status_code": 200, "response_headers": [], "response_body": ""}
 
     pacer = pace.Pacer(lambda: 40)
     scan = SimpleNamespace(request={"flow_id": "f"}, send=job_send, send_with=job_send,

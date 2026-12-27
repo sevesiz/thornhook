@@ -68,6 +68,17 @@ async def replay_send(
 
 CREDENTIALS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token")
 REFUSED = (401, 403)
+GATEWAY = 502  # from here on the answer comes from something in front of the application
+
+
+def unanswered(answers: Sequence[Any], before: int | None, worst: int = GATEWAY) -> str | None:
+    """Why these statuses say nothing about the target, or None. before: when captured."""
+    lost = sum(status is None for status in answers)
+    if lost:
+        return f"not tested: {lost} of {len(answers)} requests got no answer"
+    if answers and all(status >= worst for status in answers) and (before or 0) < worst:
+        return f"not tested: the server answered every request with {answers[0]}"
+    return None
 
 
 async def ended_login(item: Mapping[str, Any], send: Callable[[], Awaitable[Any]]) -> str | None:
@@ -108,6 +119,10 @@ def decompressed(raw: bytes, headers: Sequence[Sequence[str]]) -> bytes:
         return raw
 
 
+def location_of(headers: Sequence[Sequence[str]]) -> str:
+    return next((str(v) for k, v in headers or [] if str(k).lower() == "location"), "")
+
+
 def stored_request(flow: Mapping[str, Any], flow_id: str) -> dict[str, Any]:
     """A captured exchange (context.flows.get) as the parts needed to send it again."""
     query = flow.get("query")
@@ -121,7 +136,7 @@ def stored_request(flow: Mapping[str, Any], flow_id: str) -> dict[str, Any]:
         "headers": [[str(k), str(v)] for k, v in flow.get("request_headers") or []],
         "body": base64.b64decode(flow.get("request_body_base64") or ""),
         "http_version": flow.get("http_version") or "HTTP/1.1",
-        "status": int(flow.get("status_code") or 0),
+        "status": int(flow.get("status_code") or 0), "location": location_of(flow.get("response_headers") or []),
         # Decompressed, like the answers it is compared with.
         "response": decompressed(base64.b64decode(flow.get("response_body_base64") or ""), flow.get("response_headers") or []),
     }

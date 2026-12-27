@@ -5,6 +5,7 @@ const $ = (id) => document.getElementById(id);
 let view = null;
 let pendingLogin = null;
 let editorLoaded = false;
+let edited = false; // typed but not saved: only Save and Reload replace it
 
 const EXAMPLE = [{
   id: 'app',
@@ -37,7 +38,7 @@ function fail(reason) {
 function show(next, { keepEditor = false } = {}) {
   view = next;
   // Never leave the editor empty while rules exist: Save would delete them.
-  if (!keepEditor || !editorLoaded) $('se-rules').value = JSON.stringify(view.rules, null, 2);
+  if (!editorLoaded || (!keepEditor && !edited)) $('se-rules').value = JSON.stringify(view.rules, null, 2);
   editorLoaded = true;
   $('se-state').replaceChildren(...(view.rules.length ? view.rules.map((rule) => {
     const state = view.state[rule.id] ?? { jar: {}, values: {} };
@@ -53,7 +54,14 @@ function show(next, { keepEditor = false } = {}) {
       await refresh({ keepEditor: true });
     });
     const forget = element('button', { type: 'button', textContent: 'Forget' });
-    forget.addEventListener('click', async () => show(await invoke('session-forget', { rule: rule.id }), { keepEditor: true }));
+    forget.addEventListener('click', async () => {
+      fail(null);
+      try {
+        show(await invoke('session-forget', { rule: rule.id }), { keepEditor: true });
+      } catch (reason) {
+        fail(reason);
+      }
+    });
     const pairs = (map) => Object.entries(map).map(([k, v]) => `${k} = ${v}`).join('\n') || '(none yet)';
     return element('details', { open: true },
       element('summary', { textContent: `${rule.name} (${rule.id})${rule.enabled ? '' : ', off'}: ${rule.hosts.join(', ')} for ${rule.tools.join(', ')}` }),
@@ -81,9 +89,17 @@ async function save(rules) {
   fail(null);
   try {
     show(await invoke('session-save', { rules }));
+    return true;
   } catch (reason) {
     fail(reason);
+    return false;
   }
+}
+
+function editorRules() {
+  const rules = JSON.parse($('se-rules').value || '[]');
+  if (!Array.isArray(rules)) throw new Error('the rules are a JSON list');
+  return rules;
 }
 
 function pickLogin(flowId) {
@@ -94,26 +110,46 @@ function pickLogin(flowId) {
   });
 }
 
-$('se-save').addEventListener('click', () => {
+$('se-rules').addEventListener('input', () => { edited = true; });
+$('se-save').addEventListener('click', async () => {
   let rules;
   try {
-    rules = JSON.parse($('se-rules').value || '[]');
-    if (!Array.isArray(rules)) throw new Error('the rules are a JSON list');
+    rules = editorRules();
   } catch (reason) {
     fail(`Not valid JSON: ${reason.message}`);
     return;
   }
-  void save(rules);
+  const text = $('se-rules').value;
+  if (!(await save(rules)) || $('se-rules').value !== text) return; // refused, or typed on meanwhile
+  edited = false;
+  show(view);
 });
 $('se-example').addEventListener('click', () => {
   $('se-rules').value = JSON.stringify(EXAMPLE, null, 2);
+  edited = true;
 });
-$('se-reload').addEventListener('click', () => refresh());
-$('se-login-set').addEventListener('click', () => {
+$('se-reload').addEventListener('click', () => {
+  fail(null);
+  edited = false;
+  void refresh();
+});
+$('se-login-set').addEventListener('click', async () => {
   const ruleId = $('se-login-rule').value;
-  const rules = view.rules.map((rule) => (rule.id === ruleId ? { ...rule, login: pendingLogin } : rule));
+  const withLogin = (rules, login) => rules.map((rule) => (rule.id === ruleId ? { ...rule, login } : rule));
+  const login = pendingLogin;
+  let text = null;
+  if (edited) {
+    try { // the text being edited gets the login too, or saving it later would remove it
+      text = JSON.stringify(withLogin(editorRules(), login), null, 2);
+    } catch (reason) {
+      fail(`The text being edited is not valid JSON (${reason.message}). Correct or reload it first.`);
+      return;
+    }
+  }
+  if (!(await save(withLogin(view.rules, login)))) return;
   pendingLogin = null;
-  void save(rules);
+  $('se-login-pick').hidden = true;
+  if (text !== null) $('se-rules').value = text;
 });
 
 window.ThornhookSession = { refresh, pickLogin };

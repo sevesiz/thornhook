@@ -482,3 +482,23 @@ def test_a_race_names_the_host_of_a_request_captured_over_http2() -> None:
     item = {"method": "GET", "url": "https://a.test:8443/x", "headers": [["cookie", "s=1"]], "body": b""}
     assert policies_module.Policies.build(item).request.headers["host"] == "a.test:8443"
     assert policies_module.Policies.build({**item, "headers": [["Host", "b.test"]]}).request.headers["host"] == "b.test"
+
+
+@pytest.mark.asyncio
+async def test_a_header_that_is_not_utf8_does_not_lose_the_race(certificate: str) -> None:
+    import h2.connection
+
+    original = h2.connection.H2Connection.send_headers
+
+    def with_latin1(self: Any, stream: int, headers: Any, *args: Any, **kwargs: Any) -> Any:
+        if not self.config.client_side:
+            headers = [*headers, (b"x-name", b"caf\xe9"), (b"x-utf8", "한글".encode())]
+        return original(self, stream, headers, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(h2.connection.H2Connection, "send_headers", with_latin1)
+        async with h2_server(certificate, Shop()) as (port, _):
+            requests = [engine.Prepared("POST", "localhost", "/redeem", [("X-Name", "한글")], b"code=A")] * 3
+            version, answers = await engine.race(engine.Target("localhost", port, True), requests, _client_context(certificate), timeout=5)
+    assert version == "HTTP/2.0" and [a.error for a in answers] == [None] * 3
+    assert dict(answers[0].headers)["x-name"] == "caf\xe9" and dict(answers[0].headers)["x-utf8"] == "한글"

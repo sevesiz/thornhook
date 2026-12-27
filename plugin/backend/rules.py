@@ -13,6 +13,7 @@ otherwise trip every rule.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import secrets
 import time
@@ -23,7 +24,7 @@ from urllib.parse import urlsplit
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
-from .common_replay import decompressed, ended_login, replay_send, stored_request, with_cache_buster
+from .common_replay import decompressed, ended_login, replay_send, stored_request, unanswered, with_cache_buster
 from .rules_logic import (
     METHODS,
     RuleError,
@@ -140,21 +141,24 @@ class Rules:
         flow_id = str(scan.request.get("flow_id") or "")
         entry = self.tries.get((self.only.get((check, flow_id), ""), flow_id))
         BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
+        issues: list[ScanIssue] = []
         try:
-            issues = await work(scan, self._chosen(check, flow_id))
-        except (Throttled, PluginApiError) as exc:
-            self.context.log.warning("rules stopped: %s", exc)
+            await work(scan, self._chosen(check, flow_id), issues)
+        except asyncio.CancelledError:
             if entry is not None:
-                entry["error"] = str(exc)
-            return []
+                entry.update(error="the scan was stopped", over=True)
+            raise
         except Exception as exc:
             if entry is not None:
-                entry["error"] = str(exc) or type(exc).__name__
-            raise
+                entry["error"] = str(exc) or ("not tested: no answer in time" if isinstance(exc, TimeoutError) else type(exc).__name__)
+            if not issues and not isinstance(exc, (Throttled, PluginApiError, OSError)):
+                raise
+            # What was found before stays found.
+            self.context.log.warning("rules stopped: %s", exc or type(exc).__name__)
         finally:
             if entry is not None:
                 entry["done"] += 1
-                if entry["done"] >= entry["total"] and entry["started"]:
+                if entry.get("over") or (entry["done"] >= entry["total"] and entry["started"]):
                     self.only.pop((check, flow_id), None)
         if entry is not None:
             entry["matched"] += [issue.evidence["matched"] for issue in issues]
@@ -166,23 +170,25 @@ class Rules:
     async def input_check(self, scan: ActiveScanContext) -> list[ScanIssue]:
         return await self._tracked(INPUT_CHECK, scan, self._input_rules)
 
-    async def _request_rules(self, scan: ActiveScanContext, rules: list[dict[str, Any]]) -> list[ScanIssue]:
+    async def _request_rules(self, scan: ActiveScanContext, rules: list[dict[str, Any]], issues: list[ScanIssue]) -> None:
+        """Adds to issues as it goes: a rule that fails later does not take them along."""
         if not rules:
-            return []
+            return
         flow_id = str(scan.request.get("flow_id") or "")
         flow = self._flow(flow_id)
         item = stored_request(flow, flow_id)
         original = (item["status"], flow.get("response_headers") or [], item["response"].decode("utf-8", "replace"))
         parts = urlsplit(item["url"])
         missing: dict[tuple[Any, ...], Any] = {}
+        answers: list[Any] = []
 
         async def ask(method: str, path: str | None, headers: list[list[str]]) -> tuple[Any, Any, str, str]:
             url = item["url"] if path is None else f"{parts.scheme}://{parts.netloc}{path}"
             status, answered, body, _ = await self.pacer.send(lambda: self.send(
                 method, with_cache_buster(url, secrets.token_hex(4)), headers, b"", item["http_version"]))
+            answers.append(status)
             return status, answered, body.decode("utf-8", "replace"), url
 
-        issues = []
         for rule in rules:
             for send in rule["send"]:
                 method = send["method"] or item["method"]
@@ -204,18 +210,23 @@ class Rules:
                     key = (method, folder, str(send["headers"]))
                     if key not in missing:
                         missing[key] = await ask(method, f"{folder}/th{secrets.token_hex(6)}", headers)
-                    if matches(rule, *missing[key][:3], values) is not None:
+                    if missing[key][0] is None or matches(rule, *missing[key][:3], values) is not None:
                         continue
                 sent = f"{method} {path or parts.path or '/'}" + "".join(f", {n}: {fill(v, values)}" for n, v in send["headers"])
                 issues.append(self._issue(rule, url, shown, sent=sent))
                 break  # one finding per rule and request
-        return issues
+        self._answered(answers, item["status"])
 
-    async def _input_rules(self, scan: ActiveScanContext, rules: list[dict[str, Any]]) -> list[ScanIssue]:
+    def _answered(self, answers: list[Any], before: int | None) -> None:
+        reason = unanswered(answers, before)
+        if reason:
+            raise RulesError(reason)
+
+    async def _input_rules(self, scan: ActiveScanContext, rules: list[dict[str, Any]], issues: list[ScanIssue]) -> None:
         point = scan.insertion_point
         request = scan.request
         parts = urlsplit(str(request.get("url") or ""))
-        issues = []
+        answers: list[Any] = []
         for rule in rules:
             if point.kind not in rule["in"]:
                 continue
@@ -223,6 +234,7 @@ class Rules:
                 values = {**location(parts.hostname or "", parts.path), "random": secrets.token_hex(4), "value": point.base_value}
                 payload = fill(template, values)
                 answer = await self.pacer.send(lambda: scan.send(payload))
+                answers.append(answer.get("status_code"))
                 shown = matches(rule, answer.get("status_code"), answer.get("response_headers") or [],
                                 str(answer.get("response_body") or ""), values)
                 if shown is None or matches(rule, request.get("status_code"), request.get("response_headers") or [],
@@ -231,7 +243,7 @@ class Rules:
                 issues.append(self._issue(rule, str(request.get("url") or ""), shown,
                                           sent=f"{point.kind} {point.name} = {payload!r}", parameter=point.name))
                 break
-        return issues
+        self._answered(answers, request.get("status_code"))
 
     # -- trying one rule -----------------------------------------------------------------------
 
@@ -289,9 +301,9 @@ class Rules:
                 check, str(flow_id), concurrency=2, requests_per_second=await self.pacer.rate())
             entry["total"] = int(job.get("total") or 1)
         except Exception as exc:
-            entry["error"] = str(exc) or type(exc).__name__
+            entry.update(error=str(exc) or type(exc).__name__, over=True)
         entry["started"] = True
-        if entry["error"] or entry["done"] >= entry["total"]:  # it can finish before start() returns
+        if entry.get("over") or entry["done"] >= entry["total"]:  # it can finish before start() returns
             self.only.pop((check, str(flow_id)), None)
         while len(self.tries) > MAX_TRIES:
             self.tries.popitem(last=False)

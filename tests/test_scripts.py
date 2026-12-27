@@ -285,3 +285,45 @@ def test_the_end_of_a_large_script_is_read_too(host) -> None:
     store("late", "/late.js", late)
     second = tool(host="app.test")
     assert "/api/late" in second["endpoints"] and "not_read_in_full" not in second
+
+
+def test_long_addresses_do_not_outgrow_the_summary_and_issues_are_kept(host) -> None:
+    host.enable(PLUGIN_ID)
+    check, tool = _passive(host), _tool(host, "scripts_host")
+    for n in range(300):
+        path = f"/p.js?n={n}&q=" + "x" * 3000
+        issues = check(_script("app.test", 80, path, f"el.innerHTML = location.hash; eval(x{n}); var k='{STRIPE}';"
+                               "window.addEventListener('message', function (e) { render(e.data); });"))
+        assert "Stripe secret key in client-side code" in {i.title for i in issues}
+    assert len(tool(host="app.test")["scripts"]) == 300
+
+
+def test_issues_are_reported_when_the_summary_cannot_be_saved(host, monkeypatch) -> None:
+    from lanius_sdk import PluginApiError
+
+    host.enable(PLUGIN_ID)
+    check = _passive(host)
+    scripts = check.__self__
+
+    def full(*_a: Any, **_k: Any) -> None:
+        raise PluginApiError("storage value exceeds 1 MiB")
+
+    scripts.context = type("C", (), {"storage": type("S", (), {"get": staticmethod(lambda _k, d=None, **_: d), "set": full, "batch": full})(),
+                                     "log": scripts.context.log, "flows": scripts.context.flows, "resources": scripts.context.resources})()
+    assert "Stripe secret key in client-side code" in {i.title for i in check(_script("app.test", 80, "/a.js", f"var k='{STRIPE}';"))}
+
+
+def test_a_large_script_is_waited_for_until_it_is_in_the_history(host) -> None:
+    import threading
+
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    body = "/*" + "x" * 1_200_000 + f"*/var k='{STRIPE}';"
+    record = FlowRecord(id="soon", method="GET", scheme="http", host="app.test", port=80, path="/soon.js", started_at=1.0, status_code=200,
+                        response_headers=[("Content-Type", "application/javascript")], response_body=body.encode())
+    timer = threading.Timer(0.2, host.store.upsert, [record])
+    timer.start()
+    issues = _passive(host)(_script("app.test", 80, "/soon.js", body[:1024 * 1024], flow_id="soon"))
+    timer.join()
+    assert "Stripe secret key in client-side code" in {i.title for i in issues}

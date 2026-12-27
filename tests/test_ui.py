@@ -60,3 +60,70 @@ def test_try_does_not_send_from_a_button_that_only_says_try() -> None:
       return { sent, labels };
     """)
     assert out == {"sent": [True], "labels": ["Send POST repeatedly?"]}
+
+
+def test_authorization_settings_being_edited_are_kept_and_used() -> None:
+    out = run("""
+      const saves = [];
+      let state = { hosts: ['old.test'], detector: '', anonymous: true, unsafe_methods: false, running: true, profiles: [],
+        stats: { tested: 0, waiting: 0, skipped: 0, dropped: 0 } };
+      const page = boot({ 'authz-state': () => state, 'authz-results': () => ({ results: [] }),
+        'authz-save': (p) => { saves.push(p); state = { ...state, ...p }; return state; } });
+      page.nav('authz'); await sleep(30);
+      const type = (id, text) => { page.$(id).value = text; page.$(id).dispatchEvent(new page.w.Event('input', { bubbles: true })); };
+      type('az-hosts', 'new.test');
+      await page.w.ThornhookAuthz.refresh();
+      const kept = page.$('az-hosts').value;
+      page.$('az-run').click(); await sleep(20);                    // stop: settings are not part of it
+      type('az-hosts', 'new.test'); page.$('az-run').click(); await sleep(20);   // start: with what is on the screen
+      state = { ...state, hosts: ['later.test'] };
+      await page.w.ThornhookAuthz.refresh();
+      return { kept, saves, after: page.$('az-hosts').value };
+    """)
+    assert out["kept"] == "new.test"
+    assert out["saves"][0]["running"] is False and "hosts" not in out["saves"][0]
+    assert out["saves"][1]["running"] is True and out["saves"][1]["hosts"] == ["new.test"]
+    assert out["after"] == "later.test"  # saved: shown from the server again
+
+
+def test_session_rules_being_edited_are_kept() -> None:
+    out = run("""
+      const saves = [];
+      let rules = [{ id: 'app', name: 'App', enabled: true, hosts: ['a.test'], tools: ['replay'], login: null }];
+      const view = () => ({ rules, state: {}, events: [] });
+      const page = boot({ 'session-view': view, 'session-save': (p) => { saves.push(p.rules); rules = p.rules; return view(); } });
+      page.nav('session'); await sleep(30);
+      const editor = page.$('se-rules');
+      const type = (text) => { editor.value = text; editor.dispatchEvent(new page.w.Event('input', { bubbles: true })); };
+      type(JSON.stringify([{ ...rules[0], name: 'Edited' }]));
+      page.nav('authz'); page.nav('session'); await sleep(30);
+      const kept = JSON.parse(editor.value)[0].name;
+      page.w.ThornhookSession.pickLogin('f9'); await sleep(30);
+      page.$('se-login-set').click(); await sleep(30);
+      const now = JSON.parse(editor.value)[0];
+      type('[{ broken'); page.w.ThornhookSession.pickLogin('f8'); await sleep(30);
+      page.$('se-login-set').click(); await sleep(30);
+      const refused = { saves: saves.length, text: editor.value, error: page.$('se-error').textContent };
+      page.$('se-reload').click(); await sleep(30);
+      return { kept, now, saved: saves[0][0], refused, reloaded: JSON.parse(editor.value)[0].name };
+    """)
+    assert out["kept"] == "Edited" and (out["now"]["name"], out["now"]["login"]) == ("Edited", "f9")
+    assert (out["saved"]["name"], out["saved"]["login"]) == ("App", "f9")
+    assert out["refused"]["saves"] == 1 and out["refused"]["text"] == "[{ broken" and "JSON" in out["refused"]["error"]
+    assert out["reloaded"] == "App"
+
+
+def test_failures_of_small_buttons_are_shown() -> None:
+    out = run("""
+      const no = () => { throw new Error('not now'); };
+      const page = boot({ 'authz-state': () => ({ hosts: [], detector: '', anonymous: true, unsafe_methods: false, running: false, profiles: [], stats: {} }),
+        'authz-results': () => ({ results: [] }), 'authz-clear': no, 'rules-view': () => ({ text: '', rules: [] }), 'rules-examples': no,
+        'session-view': () => ({ rules: [{ id: 'a', name: 'A', enabled: true, hosts: ['h'], tools: ['replay'], login: null }], state: {}, events: [] }),
+        'session-forget': no });
+      for (const panel of ['authz', 'rules', 'session']) { page.nav(panel); await sleep(20); }
+      page.$('az-clear').click(); page.$('az-clear').click(); page.$('ru-examples').click();
+      [...page.$('se-state').querySelectorAll('button')].find((b) => b.textContent === 'Forget').click();
+      await sleep(40);
+      return ['az-error', 'ru-error', 'se-error'].map((id) => page.$(id).textContent);
+    """)
+    assert out == ["not now"] * 3

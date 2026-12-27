@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import threading
 import time
@@ -38,13 +39,14 @@ from .authz_compare import (
 from .common_access import compare_access, login_of, requests_needed
 from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, agent_limits, agent_room, shared_pacer
-from .common_replay import replay_send as common_send, stored_request
+from .common_replay import location_of, replay_send as common_send, stored_request
 from .regex_guard import problem
 from .spec import ModuleSpec
 
 CONFIG_KEY = "authz.config"
 RESULTS_KEY = "authz.results"
 MAX_RESULTS = 500
+MAX_RESULTS_SIZE = 900_000  # one stored value may have 1 MiB
 MAX_PROFILES = 10
 MAX_DETECTOR = 500
 QUEUE_SIZE = 200
@@ -191,11 +193,14 @@ class Authz:
             "flow_id": flow.id, "method": request.method, "url": request.pretty_url, "headers": headers,
             "body": request.raw_content or b"", "http_version": request.http_version,
             "status": flow.response.status_code, "response": flow.response.get_content(strict=False) or b"", "round": self.round,
+            "location": flow.response.headers.get("location", ""),
         })
 
-    @staticmethod
-    def _key(item: Mapping[str, Any]) -> str:
-        return hashlib.sha256(f"{item['method']} {item['url']}".encode() + b"\0" + item["body"]).hexdigest()
+    def _key(self, item: Mapping[str, Any]) -> str:
+        """The same request under the same settings; new credentials are worth another test."""
+        config = self.config()
+        asked = json.dumps([item["method"], item["url"], self.profiles(config), config["detector"]])
+        return hashlib.sha256(asked.encode() + b"\0" + item["body"]).hexdigest()
 
     def enqueue(self, item: dict[str, Any], *, force: bool = False) -> bool:
         key = self._key(item)
@@ -206,7 +211,7 @@ class Authz:
             for _ in range(WORKERS):
                 self.workers.append(self.context.tasks.create(self._worker()))
         try:
-            self.queue.put_nowait(item)
+            self.queue.put_nowait({**item, "key": key})
         except asyncio.QueueFull:
             self.stats["dropped"] += 1
             return False
@@ -220,9 +225,11 @@ class Authz:
             item = await self.queue.get()
             try:
                 result = await self.test(item)
+                if any(outcome["verdict"] == "error" for outcome in result["results"]):
+                    self.seen.discard(item["key"])  # tried again when it comes by
                 await asyncio.to_thread(self._record, result)
             except _Stopped:
-                self.seen.discard(self._key(item))
+                self.seen.discard(item["key"])
             except Exception:  # one bad request must not stop the worker
                 self.context.log.warning("authorization test failed for %s", item.get("url"), exc_info=True)
             finally:
@@ -249,8 +256,8 @@ class Authz:
                 raise
             except Exception as exc:  # timeout, scope guard, connection, server too busy
                 status, response_headers, body, flow_id, error = None, [], b"", None, str(exc) or type(exc).__name__
-            location = next((v for k, v in response_headers if k.lower() == "location"), "")
-            result, score = verdict(item["status"], item["response"], status, body, location, config["detector"])
+            result, score = verdict(item["status"], item["response"], status, body, location_of(response_headers), config["detector"],
+                                    original_location=item.get("location", ""), method=item["method"])
             outcomes.append({
                 "profile": profile["id"], "name": profile["name"], "status": status, "length": len(body),
                 "similarity": round(score, 3), "verdict": result, "flow_id": flow_id, "error": error,
@@ -265,7 +272,13 @@ class Authz:
         with self._results_lock:
             results = self.context.storage.get(RESULTS_KEY, [])
             results.append(dict(result))
-            self.context.storage.set(RESULTS_KEY, results[-MAX_RESULTS:])
+            kept, size = 0, 0
+            for entry in reversed(results[-MAX_RESULTS:]):
+                size += len(json.dumps(entry)) + 2
+                if size > MAX_RESULTS_SIZE:
+                    break
+                kept += 1
+            self.context.storage.set(RESULTS_KEY, results[len(results) - kept:])
 
     # -- actions ----------------------------------------------------------------------
 
@@ -396,12 +409,15 @@ def _unmask(profile: Mapping[str, Any], stored: list[dict[str, Any]]) -> dict[st
     before = next((p for p in stored if p["id"] == profile.get("id")), None)
     if before is None:
         return dict(profile)
-    values = {name.lower(): value for name, value in before["set"]}
+    values = [(name.lower(), value) for name, value in before["set"]]
     headers = []
     for item in profile.get("set") or []:
         name, value = (list(item) + ["", ""])[:2]
-        original = values.get(str(name).lower())
-        headers.append([name, original if original is not None and value == _mask(original) else value])
+        # Two headers can share a name: each stored one is used once.
+        match = next((v for v in values if v[0] == str(name).lower() and value == _mask(v[1])), None)
+        if match is not None:
+            values.remove(match)
+        headers.append([name, match[1] if match is not None else value])
     return {**profile, "set": headers}
 
 

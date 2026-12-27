@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from lanius_sdk import PluginApiError
 
-from .common_replay import CREDENTIALS, REFUSED
+from .common_replay import CREDENTIALS
 from .common_text import similarity
 
 SAME = 0.95  # share of the text that has to be equal
@@ -40,7 +40,7 @@ def requests_needed(items: Sequence[Mapping[str, Any]], accounts: Mapping[str, l
     """How many requests compare_access sends for these."""
     logins = [sorted(str(h[1]) for h in login) for login in accounts.values()]
     return sum(1 + sum(login != _own(item) for login in logins)
-               for item in items if item["method"] in METHODS and item["status"] and item["status"] < 300)
+               for item in items if item["method"] in METHODS and item["status"] and item["status"] < 300 and item["response"])
 
 
 async def compare_access(
@@ -50,7 +50,10 @@ async def compare_access(
     """items: common_replay.stored_request. send(item, headers, account) -> (status, body, flow id)."""
     out: dict[str, Any] = {"same_answer_for_others": [], "same_answer_without_login": [], "another_answer": [], "refused_for_all": 0,
                            "not_tested": {}, "not_finished": []}
+    if "none" in accounts:
+        raise PluginApiError('an account cannot be called "none": that is the test without a login')
     accepted: set[str] = set()
+    refused: set[str] = set()
     end = time.monotonic() + seconds
     for item in items:
         flow_id = item["flow_id"]
@@ -60,12 +63,15 @@ async def compare_access(
         if not item["status"] or item["status"] >= 300:
             out["not_tested"][flow_id] = f"it was answered {item['status']} when captured"
             continue
+        if not item["response"]:
+            out["not_tested"][flow_id] = "it has no body to compare"
+            continue
         if time.monotonic() > end:
             out["not_finished"].append(flow_id)
             continue
         plain = [list(h) for h in item["headers"] if str(h[0]).lower() not in CREDENTIALS]
         own = _own(item)
-        same, other = {}, {}
+        same, other, silent = {}, {}, []
         for name, login in {"none": [], **accounts}.items():
             if login and sorted(str(h[1]) for h in login) == own:
                 accepted.add(name)
@@ -77,14 +83,15 @@ async def compare_access(
             except Exception as exc:
                 out["not_tested"][flow_id] = str(exc) or type(exc).__name__
                 break
-            if status in REFUSED or status == 404 or (status and 300 <= status < 400):
-                continue
-            if status and status < 300:
+            if status is None or status >= 500:
+                silent.append(f"{name}: {'no answer' if status is None else f'answered {status}'}")
+            elif status >= 300:
+                refused.add(name)
+            else:
                 accepted.add(name)
-            if status and status < 300 and similarity(item["response"], body) >= SAME:
-                same[name] = new_id
-            elif status and status < 300:
-                other[name] = new_id
+                (same if similarity(item["response"], body) >= SAME else other)[name] = new_id
+        if silent and flow_id not in out["not_tested"]:
+            out["not_tested"][flow_id] = "; ".join(silent)
         row = {"request": f"{item['method']} {item['url']}", "flow_id": flow_id}
         if "none" in same:
             out["same_answer_without_login"].append(row)
@@ -94,7 +101,7 @@ async def compare_access(
             out["another_answer"].append({**row, "accounts": other})
         if not same and not other and flow_id not in out["not_tested"]:
             out["refused_for_all"] += 1
-    silent = [name for name in accounts if name not in accepted]
-    if silent:
-        out["never_accepted"] = f"{', '.join(silent)}: refused every time. Either everything is well protected or that login has ended; check it with a request of its own"
+    never = [name for name in accounts if name in refused and name not in accepted]
+    if never:
+        out["never_accepted"] = f"{', '.join(never)}: refused every time. Either everything is well protected or that login has ended; check it with a request of its own"
     return {**out, "note": NOTE}

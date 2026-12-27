@@ -17,8 +17,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import threading
 import re
+import threading
+import time
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
@@ -43,6 +44,8 @@ STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only,
 HOSTS_KEY = "scripts-hosts"
 PASSIVE_LIMIT = 1024 * 1024  # what Lanius hands to a passive check
 MAX_PENDING = 50
+MAX_ADDRESS = 300  # an address is kept in many places of a summary
+HISTORY_WAIT = 2.0  # s; an exchange is written to the history a moment after it is scanned
 MAX_PAGES = 50  # of 100 requests, for what was called already
 
 
@@ -73,6 +76,11 @@ def _may_be_cut(snapshot: Mapping[str, Any]) -> bool:
     length = next((str(v) for k, v in snapshot.get("response_headers") or [] if str(k).lower() == "content-length"), "")
     body = str(snapshot.get("response_body") or "")
     return (length.isdigit() and int(length) >= PASSIVE_LIMIT) or len(body) * 4 >= PASSIVE_LIMIT and len(body.encode("utf-8", "replace")) >= PASSIVE_LIMIT - 4
+
+
+def _short(url: str) -> str:
+    """An address for the summary: a very long one cut, and still told apart from others."""
+    return url if len(url) <= MAX_ADDRESS else f"{url[:MAX_ADDRESS - 20]}...{_digest(url)[:12]}"
 
 
 def _digest(value: str) -> str:
@@ -132,7 +140,7 @@ class Scripts:
         flow_id = str(snapshot.get("flow_id") or "")
         if flow_id and _may_be_cut(snapshot):
             try:
-                snapshot = self._whole(flow_id)
+                snapshot = self._written(flow_id)
             except PluginApiError:  # not in the history yet, or too large: tried again when the summary is opened
                 self._merge(_site(snapshot.get("host"), snapshot.get("port")), _url(snapshot), pending=flow_id)
         return self._review(kind, snapshot)
@@ -140,6 +148,17 @@ class Scripts:
     def _whole(self, flow_id: str) -> dict[str, Any]:
         flow = self.context.flows.get(flow_id, in_scope_only=False)
         return {**flow, "response_body": _decode_body(flow)}
+
+    def _written(self, flow_id: str) -> dict[str, Any]:
+        """_whole, once the history has it. Runs in a thread of its own; found later, its issues could not be reported."""
+        end = time.monotonic() + HISTORY_WAIT
+        while True:
+            try:
+                return self._whole(flow_id)
+            except PluginApiError as exc:
+                if "not found" not in str(exc) or time.monotonic() > end:
+                    raise
+            time.sleep(0.05)
 
     def _finish(self, site: str) -> None:
         """Read what the passive check saw only the start of."""
@@ -180,6 +199,8 @@ class Scripts:
         secrets: Iterable[Mapping[str, Any]] = (), pending: str | None = None,
     ) -> None:
         """pending: the flow whose body still has to be read in full; empty once it was."""
+        url = _short(url)
+        maps = [{**item, "url": _short(item["url"])} for item in maps or []]
         with self.lock:
             key = _key(host)
             summary = self.context.storage.get(key, _empty_summary())
@@ -244,10 +265,13 @@ class Scripts:
                     changed = True
             if changed:
                 hosts = self.context.storage.get(HOSTS_KEY, [])
-                if host not in hosts:
-                    self.context.storage.batch({key: summary, HOSTS_KEY: sorted([*hosts, host])})
-                else:
-                    self.context.storage.set(key, summary)
+                try:
+                    if host not in hosts:
+                        self.context.storage.batch({key: summary, HOSTS_KEY: sorted([*hosts, host])})
+                    else:
+                        self.context.storage.set(key, summary)
+                except PluginApiError as exc:  # too large: the issues of this script are still reported
+                    self.context.log.warning("the script summary of %s was not updated: %s", host, exc)
 
     # -- issues ---------------------------------------------------------------------
 
@@ -401,8 +425,6 @@ class Scripts:
         return {"url": url, "kind": kind or "text", "inline_scripts": len(texts) if kind == "html" else None, **result}
 
     def open(self, event: Mapping[str, Any]) -> dict[str, Any]:
-        import time
-
         flow_id = event.get("flow_id")
         if not isinstance(flow_id, str) or not flow_id:
             raise ScriptsError("select a captured response first")

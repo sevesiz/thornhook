@@ -17,13 +17,17 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from lanius_sdk import PluginApiError
 
+from .common_replay import GATEWAY
 from .common_text import COMPARE_LIMIT, similarity
 
 CREDENTIAL_HEADERS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+# A login of its own replaces these; an API key can belong to the application, so it stays.
+LOGIN_HEADERS = {"cookie", "authorization", "x-auth-token"}
 ANONYMOUS = {"id": "anonymous", "name": "No credentials", "set": [], "remove": list(CREDENTIAL_HEADERS)}
 STATIC = re.compile(r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|txt)$", re.I)
 SIMILAR = 0.9
+_LOGIN_PAGE = re.compile(r"(?i)log[_-]?in|sign[_-]?in|(?<![a-z])(?:o?auth[0-9]?|authenticat(?:e|ion)|authorize|sso)(?![a-z])")
 _PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
 
@@ -62,6 +66,8 @@ def apply_profile(headers: Sequence[Sequence[str]], profile: Mapping[str, Any]) 
     """The request headers as this profile would send them."""
     replaced = {name.lower() for name, _ in profile["set"]}
     dropped = {name.lower() for name in profile["remove"]} | replaced
+    if replaced & LOGIN_HEADERS:
+        dropped |= LOGIN_HEADERS  # or the request would still carry the original user
     out = [[str(name), str(value)] for name, value in headers if str(name).lower() not in dropped]
     out += [[name, value] for name, value in profile["set"]]
     return out
@@ -88,7 +94,7 @@ def should_test(method: str, host: str, path: str, headers: Iterable[Sequence[st
 
 def verdict(
     original_status: int, original_body: bytes, status: int | None, body: bytes,
-    location: str = "", detector: str = "",
+    location: str = "", detector: str = "", *, original_location: str = "", method: str = "GET",
 ) -> tuple[str, float]:
     """("bypassed" | "enforced" | "unclear" | "error", similarity) for one profile."""
     if status is None:
@@ -103,10 +109,17 @@ def verdict(
             pass
     if status in (401, 403, 407):
         return "enforced", score
-    if 300 <= status < 400 and re.search(r"(?i)log[_-]?in|sign[_-]?in|auth|sso", location):
+    if 300 <= status < 400 and _LOGIN_PAGE.search(location):
         return "enforced", score
+    if status >= GATEWAY:
+        return "unclear", score  # from something in front of the application
     if 200 <= original_status < 300 and status >= 400:
         return "enforced", score
+    if status == original_status and location != original_location:
+        return "unclear", score
+    if not original_body and not body and not location:
+        # Nothing to compare. A change that was accepted is still a change.
+        return "bypassed" if status == original_status and status < 300 and method not in SAFE_METHODS else "unclear", score
     if status == original_status and score >= SIMILAR:
         return "bypassed", score
     return "unclear", score
