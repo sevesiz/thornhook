@@ -436,3 +436,49 @@ async def test_an_agent_may_give_the_body_as_json() -> None:
         races.context.settings = SimpleNamespace(get=lambda _key: True)
         await races.by_agent("f", 3, True, {"code": "FRESH"})
     assert shop.bodies == [b'{"code": "FRESH"}'] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_switch_of_protocols_ends_the_answer(tmp_path) -> None:
+    """In a process of its own: when this fails, it never comes back."""
+    script = tmp_path / "switch.py"
+    script.write_text(f"""
+import asyncio, sys
+sys.path[:0] = {[str(ROOT / "tests")]!r}
+import test_race as t
+async def handle(reader, writer):
+    await reader.readuntil(b"\\r\\n\\r\\n")
+    writer.write(b"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n\\r\\n")
+async def main():
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    asked = [t.engine.Prepared("GET", "localhost", "/ws", [("Upgrade", "websocket")])] * 2
+    _, answers = await t.engine.race(t.engine.Target("127.0.0.1", port, False), asked, None, timeout=2)
+    print([(a.status, a.error) for a in answers])
+asyncio.run(main())
+""", encoding="utf-8")
+    process = await asyncio.create_subprocess_exec(sys.executable, str(script), stdout=asyncio.subprocess.PIPE)
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(), 15)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        pytest.fail("the race never ended")
+    assert out.decode().strip() == "[(101, None), (101, None)]"
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_takes_no_data_ends_the_race(monkeypatch) -> None:
+    async def never(_self: Any) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", never)
+    async with h1_server(Shop()) as (port, _):
+        with pytest.raises(engine.RaceError):
+            await asyncio.wait_for(engine.race(engine.Target("127.0.0.1", port, False), _requests(2), None, timeout=0.3), 5)
+
+
+def test_a_race_names_the_host_of_a_request_captured_over_http2() -> None:
+    item = {"method": "GET", "url": "https://a.test:8443/x", "headers": [["cookie", "s=1"]], "body": b""}
+    assert policies_module.Policies.build(item).request.headers["host"] == "a.test:8443"
+    assert policies_module.Policies.build({**item, "headers": [["Host", "b.test"]]}).request.headers["host"] == "b.test"

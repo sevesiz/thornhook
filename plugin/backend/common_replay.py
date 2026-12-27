@@ -17,6 +17,15 @@ from urllib.parse import urlsplit, urlunsplit
 TIMEOUT = 30.0
 
 
+def wire_headers(headers: Sequence[Sequence[str]], url: str) -> list[tuple[bytes, bytes]]:
+    """The headers as given, with a Host if there is none: HTTP/2 keeps the
+    host outside the headers, so a request captured there comes without."""
+    fields = [(str(k).encode(), str(v).encode()) for k, v in headers]
+    if not any(k.lower() == b"host" for k, _ in fields):
+        fields.insert(0, (b"Host", urlsplit(url).netloc.rpartition("@")[2].encode()))
+    return fields
+
+
 async def replay_send(
     method: str, url: str, headers: list[list[str]], body: bytes, http_version: str,
     *, source: str, marks: Mapping[str, Any] = {},
@@ -29,7 +38,9 @@ async def replay_send(
     port = parts.port or (443 if parts.scheme == "https" else 80)
     client = connection.Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", 0), timestamp_start=time.time())
     flow = http.HTTPFlow(client, connection.Server(address=(parts.hostname or "", port)))
-    flow.request = http.Request.make(method, url, body, [(k.encode(), v.encode()) for k, v in headers])
+    flow.request = http.Request.make(method, url, body)
+    # After the URL, which would replace a Host that differs from it on purpose.
+    flow.request.headers = http.Headers(wire_headers(headers, url))
     # Request.make normalizes the URL; the path must go out exactly as given
     # ("//admin", "/admin;/", "/admin?" are different requests on purpose).
     after_host = url.split("://", 1)[-1]
@@ -39,7 +50,7 @@ async def replay_send(
     flow.request.http_version = http_version or "HTTP/1.1"
     flow.request.headers.pop("transfer-encoding", None)
     flow.request.raw_content = body  # as captured: setting .content would compress it once more
-    if body:
+    if body or "content-length" in flow.request.headers:
         flow.request.headers["content-length"] = str(len(body))
     flow.is_replay = "request"
     flow.metadata["lanius.source"] = source

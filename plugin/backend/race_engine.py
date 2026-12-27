@@ -252,7 +252,10 @@ async def _race_h1(
         for (_, writer), (_, data) in zip(links, prepared):
             writer.write(data[:-1])
         try:
-            await asyncio.gather(*(writer.drain() for _, writer in links))
+            async with asyncio.timeout(timeout):
+                await asyncio.gather(*(writer.drain() for _, writer in links))
+        except TimeoutError:
+            raise RaceError("the server did not take the requests in time; nothing was released") from None
         except OSError as exc:
             raise RaceError(f"the server closed a connection before the release: {exc}") from exc
         await asyncio.sleep(SETTLE)
@@ -268,7 +271,9 @@ async def _race_h1(
                         event = conn.next_event()
                         if event is h11.NEED_DATA:
                             conn.receive_data(await reader.read(READ))
-                        elif isinstance(event, h11.Response):
+                        elif event is h11.PAUSED:  # another protocol from here on; without this it asks forever
+                            break
+                        elif isinstance(event, h11.Response) or (isinstance(event, h11.InformationalResponse) and event.status_code == 101):
                             answer.status = event.status_code
                             answer.headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in event.headers.raw_items()]
                         elif isinstance(event, h11.Data):

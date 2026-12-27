@@ -1,0 +1,57 @@
+"""What a request that is sent again looks like when it leaves."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from conftest import ROOT
+
+spec = importlib.util.spec_from_file_location("th_replay", ROOT / "plugin" / "backend" / "common_replay.py")
+replay = importlib.util.module_from_spec(spec)
+sys.modules["th_replay"] = replay
+spec.loader.exec_module(replay)
+
+
+async def _sent(monkeypatch, headers: list[list[str]], body: bytes = b"", method: str = "GET", version: str = "HTTP/2.0") -> Any:
+    from mitmproxy import ctx
+    from mitmproxy.addons import clientplayback
+
+    flows = []
+
+    class Handler:
+        def __init__(self, flow: Any, _options: Any) -> None:
+            flows.append(flow)
+
+        async def replay(self) -> None:
+            pass
+
+    monkeypatch.setattr(clientplayback, "ReplayHandler", Handler)
+    monkeypatch.setattr(ctx, "options", SimpleNamespace(), raising=False)
+    await replay.replay_send(method, "https://a.test:8443//x?q=%2e", headers, body, version, source="replay")
+    return flows[0]
+
+
+@pytest.mark.asyncio
+async def test_a_request_captured_over_http2_gets_its_host_back(monkeypatch) -> None:
+    flow = await _sent(monkeypatch, [["cookie", "s=1"]])
+    assert list(flow.request.headers.items(multi=True)) == [("Host", "a.test:8443"), ("cookie", "s=1")]
+    assert (flow.request.host, flow.request.port, flow.request.path) == ("a.test", 8443, "//x?q=%2e")
+
+
+@pytest.mark.asyncio
+async def test_a_host_header_that_was_set_is_kept(monkeypatch) -> None:
+    flow = await _sent(monkeypatch, [["Host", "other.test"]], version="HTTP/1.1")
+    assert flow.request.headers["host"] == "other.test"
+    assert (flow.request.host, flow.server_conn.address) == ("a.test", ("a.test", 8443))
+
+
+@pytest.mark.asyncio
+async def test_the_length_is_that_of_the_body(monkeypatch) -> None:
+    for body, length in ((b"abc", "3"), (b"", "0")):
+        flow = await _sent(monkeypatch, [["Host", "a.test"], ["Content-Length", "99"]], body, "POST")
+        assert flow.request.headers.get_all("content-length") == [length]

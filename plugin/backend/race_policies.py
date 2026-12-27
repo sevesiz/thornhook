@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from lanius_sdk import PluginApiError
 
+from .common_replay import wire_headers
 from .race_engine import Answer, Prepared, Target, race
 
 MAX_REQUESTS = 30
@@ -64,7 +65,8 @@ class Policies:
         port = parts.port or (443 if parts.scheme == "https" else 80)
         client = connection.Client(peername=("127.0.0.1", 0), sockname=("127.0.0.1", 0), timestamp_start=time.time())
         flow = http.HTTPFlow(client, connection.Server(address=(parts.hostname or "", port)))
-        flow.request = http.Request.make(item["method"], item["url"], b"", [(k.encode(), v.encode()) for k, v in item["headers"]])
+        flow.request = http.Request.make(item["method"], item["url"], b"")
+        flow.request.headers = http.Headers(wire_headers(item["headers"], item["url"]))
         flow.request.path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         flow.request.raw_content = item["body"]
         flow.request.timestamp_start = flow.request.timestamp_end = time.time()
