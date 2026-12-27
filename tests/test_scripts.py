@@ -253,7 +253,7 @@ def test_passive_check_reports_and_keeps_a_summary(host) -> None:
 
     hosts = asyncio.run(invoke("scripts-hosts"))["hosts"]
     assert hosts == [{"host": "app.test", "scripts": 1, "endpoints": hosts[0]["endpoints"], "secrets": hosts[0]["secrets"],
-                      "advisories": hosts[0]["advisories"], "maps": 1, "unchecked_listeners": 1}]
+                      "advisories": hosts[0]["advisories"], "maps": 1, "flows": hosts[0]["flows"], "unchecked_listeners": 1}]
     detail = asyncio.run(invoke("scripts-host", host="app.test"))
     assert hosts[0]["advisories"] == len(detail["advisories"]) >= 5
     assert "/api/v2/orders" in detail["endpoints"] and "/v1/secret-admin" in detail["endpoints"]

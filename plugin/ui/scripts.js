@@ -55,6 +55,17 @@ function domBlock(sinks, sources, listeners) {
     ])) : null);
 }
 
+function flowsBlock(flows, complete = true) {
+  const place = (p) => element('span', { className: 'mono snippet', textContent: (p.line ? `${p.line}: ` : '') + p.snippet });
+  return section('DOM XSS: from the attacker to a sink', flows.length,
+    complete ? null : element('p', { className: 'muted', textContent: 'Not followed to the end: the script is too large or could not be read in full.' }),
+    flows.length ? table(['From', 'To', 'Severity', 'Way', 'Keep in mind'], flows.map((f) => [
+      f.source, element('span', { className: f.severity === 'high' ? 'ui-error' : '', textContent: f.sink }), `${f.severity}, ${f.confidence}`,
+      element('div', {}, ...[f.from, ...(f.steps || []), f.to].map((p) => element('div', {}, place(p))),
+        ...(f.url ? [element('div', { className: 'muted', textContent: f.url })] : [])),
+      f.notes.join(' ')])) : null);
+}
+
 function librariesBlock(libraries, advisories) {
   const list = Array.isArray(libraries) ? libraries : Object.entries(libraries).map(([name, version]) => ({ name, version }));
   return section('Libraries', list.length,
@@ -79,6 +90,7 @@ async function showHost(host) {
       s.source_map ? element('span', { className: 'mono', textContent: s.source_map }) : '']);
     $('scr-detail').replaceChildren(
       element('h3', { textContent: d.host }),
+      flowsBlock(d.flows),
       secretsBlock(d.secrets),
       librariesBlock(d.libraries, d.advisories),
       mapsBlock(d.maps),
@@ -102,6 +114,7 @@ async function refresh() {
         element('td', { textContent: h.host }),
         element('td', { textContent: String(h.scripts) }),
         element('td', { className: h.secrets ? 'ui-error' : '', textContent: String(h.secrets) }),
+        element('td', { className: h.flows ? 'ui-error' : '', textContent: String(h.flows) }),
         element('td', { className: h.advisories ? 'ui-error' : '', textContent: String(h.advisories) }),
         element('td', { textContent: String(h.endpoints) }));
       row.dataset.host = h.host;
@@ -109,8 +122,8 @@ async function refresh() {
       return row;
     });
     $('scr-hosts').replaceChildren(
-      element('thead', {}, element('tr', {}, ...['Host', 'Scripts', 'Secrets', 'Advisories', 'Endpoints'].map((h) => element('th', { textContent: h })))),
-      element('tbody', {}, ...(rows.length ? rows : [element('tr', {}, element('td', { className: 'muted', colSpan: 5, textContent: 'Nothing yet. Browse an in-scope site through the proxy.' }))])));
+      element('thead', {}, element('tr', {}, ...['Host', 'Scripts', 'Secrets', 'DOM XSS', 'Advisories', 'Endpoints'].map((h) => element('th', { textContent: h })))),
+      element('tbody', {}, ...(rows.length ? rows : [element('tr', {}, element('td', { className: 'muted', colSpan: 6, textContent: 'Nothing yet. Browse an in-scope site through the proxy.' }))])));
     if (selected && hosts.some((h) => h.host === selected)) await showHost(selected);
   } catch (reason) {
     fail(reason);
@@ -132,6 +145,7 @@ async function analyzeFlow(flowId) {
     $('scr-detail').replaceChildren(
       element('h3', { textContent: r.url }),
       element('p', { className: 'muted', textContent: `${r.kind}, ${r.bytes} characters${r.inline_scripts !== null ? `, ${r.inline_scripts} inline scripts` : ''}${r.source_map ? `, source map: ${r.source_map}` : ''}` }),
+      flowsBlock(r.dom.flows, r.dom.flows_complete),
       secretsBlock(r.secrets),
       librariesBlock(r.libraries, r.advisories),
       domBlock(r.dom.sinks, r.dom.sources, r.dom.message_listeners),

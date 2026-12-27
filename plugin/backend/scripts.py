@@ -2,7 +2,7 @@
 
 A passive check reads every in-scope script and page as it is captured and
 keeps a summary per host and port in the project: endpoints, secrets, DOM sinks and
-sources, postMessage listeners, libraries with known problems, and source
+sources and the ways between them, postMessage listeners, libraries with known problems, and source
 maps. Findings that matter on their own become Issues. The Thornhook tab and
 MCP tools read the summary, and a script can be analyzed in full from HTTP
 history. Lanius hands the passive check at most the first 1 MiB of a body;
@@ -41,6 +41,8 @@ MAX_SCRIPTS_PER_HOST = 300
 MAX_SECRETS_PER_HOST = 200
 MAX_LISTENERS_PER_HOST = 100
 MAX_MAPS_PER_HOST = 100
+MAX_FLOWS_PER_HOST = 60
+MAX_FLOW_ISSUES = 10  # of one script
 MAX_VERSIONS_PER_HOST = 20  # of one library
 MAX_ADVISORIES_TOLD = 40  # to an agent; some libraries have more than a hundred
 MAX_ADVISORIES_LISTED = 25  # in the text of an issue
@@ -98,7 +100,7 @@ def _key(host: str) -> str:
 def _empty_summary() -> dict[str, Any]:
     return {
         "scripts": {}, "endpoints": [], "secrets": [], "sinks": {}, "sources": {},
-        "listeners": [], "libraries": {}, "maps": [], "pending": {},
+        "listeners": [], "flows": [], "libraries": {}, "maps": [], "pending": {},
     }
 
 
@@ -140,6 +142,26 @@ def _library_issue(url: str, library: Mapping[str, str], problems: list[dict[str
                     f"Replace {name} or move to a release line that is still maintained: not all of this is fixed in any version.",
         evidence={"url": url, **({"script": address} if address and address != url else {}), "library": name, "version": version},
         fingerprint=f"thornhook:library:{name}:{version}",
+    )
+
+
+def _flow_issue(url: str, flow: Mapping[str, Any]) -> ScanIssue:
+    """What an attacker controls reaches code that makes markup, script or an address of it."""
+    source, sink = flow["source"], flow["sink"]
+    address = flow["kind"] == "address"
+    line = f" (line {flow['to']['line']})" if "line" in flow["to"] else ""
+    path = [flow["from"], *flow["steps"], flow["to"]]
+    return ScanIssue(
+        title=f"{'DOM-based open redirect or XSS' if address else 'DOM-based XSS'}: {source} reaches {sink}",
+        severity=flow["severity"],
+        confidence=flow["confidence"],
+        detail=f"In {url}, {source} reaches {sink}{line}. Found by reading the script, not by running it.\n\n"
+               + "".join(f"- {note}\n" for note in flow["notes"]) + "\nThe way it takes:\n"
+               + "\n".join(f"{i}. {'line ' + str(p['line']) + ': ' if 'line' in p else ''}{p['snippet']}" for i, p in enumerate(path, 1)),
+        remediation="Compare the address with a list of allowed ones, or accept only paths of this site." if address else
+                    "Write it as text (textContent), or clean it with a maintained sanitizer such as DOMPurify first.",
+        evidence={"url": url, "source": source, "sink": sink, "snippet": flow["to"]["snippet"]},
+        fingerprint=f"thornhook:domflow:{_digest('|'.join((url.partition('?')[0], source, sink, flow['to']['snippet'])))}",
     )
 
 
@@ -216,11 +238,10 @@ class Scripts:
         addresses = script_addresses(body, url) if kind == "html" else [url]
         if not texts and not addresses:
             return []
-        text = "\n;\n".join(texts)
-        result = analyze_text(text, self.database, addresses)
+        result = analyze_text(texts if kind == "html" else texts[0] if texts else "", self.database, addresses)
         if not texts and not result["libraries"]:
             return []
-        reference = source_map_reference(text, snapshot.get("response_headers") or [])
+        reference = source_map_reference("\n".join(texts), snapshot.get("response_headers") or [])
         self._merge(host, url, result=result, reference=reference)
         return self._issues(url, result)
 
@@ -270,6 +291,12 @@ class Scripts:
                     item = {**listener, "url": url}
                     if item not in summary["listeners"] and len(summary["listeners"]) < MAX_LISTENERS_PER_HOST:
                         summary["listeners"].append(item)
+                        changed = True
+                flows = summary.setdefault("flows", [])
+                for flow in result["dom"]["flows"]:
+                    item = {**{k: v for k, v in flow.items() if k != "steps"}, "url": url}
+                    if item not in flows and len(flows) < MAX_FLOWS_PER_HOST:
+                        flows.append(item)
                         changed = True
                 for library in result["libraries"]:
                     versions = _versions(summary["libraries"].get(library["name"]))
@@ -324,6 +351,7 @@ class Scripts:
             problems = [a for a in result["advisories"] if (a["library"], a["version"]) == (name, version)]
             if problems:
                 issues.append(_library_issue(url, library, problems))
+        issues += [_flow_issue(url, flow) for flow in result["dom"].get("flows", [])[:MAX_FLOW_ISSUES]]
         unchecked = [item for item in result["dom"]["message_listeners"] if not item["checks_origin"]]
         if unchecked:
             issues.append(ScanIssue(
@@ -363,7 +391,7 @@ class Scripts:
             out.append({
                 "host": host, "scripts": len(summary["scripts"]), "endpoints": len(summary["endpoints"]),
                 "secrets": len(summary["secrets"]), "advisories": len(self._advisories(summary)),
-                "maps": len(summary["maps"]),
+                "maps": len(summary["maps"]), "flows": len(summary.get("flows", [])),
                 "unchecked_listeners": sum(1 for item in summary["listeners"] if not item["checks_origin"]),
             })
         return {"hosts": out}
@@ -373,6 +401,7 @@ class Scripts:
         self._finish(site)
         summary = self.context.storage.get(_key(site), _empty_summary())
         pending = summary.pop("pending", None)
+        summary.setdefault("flows", [])
         summary["advisories"] = self._advisories(summary)
         return {"host": site, **summary, **({"not_read_in_full": pending} if pending else {})}
 
@@ -454,7 +483,7 @@ class Scripts:
                 raise ScriptsError("this response is not a source map")
             return {"url": url, "kind": kind, "source_map": summary}
         texts = scripts_in(snapshot) if kind else [body]
-        result = analyze_text("\n;\n".join(texts), self.database, script_addresses(body, url) if kind == "html" else [url])
+        result = analyze_text(texts if kind == "html" else texts[0] if texts else "", self.database, script_addresses(body, url) if kind == "html" else [url])
         result["source_map"] = source_map_reference("\n".join(texts), flow.get("response_headers") or [])
         return {"url": url, "kind": kind or "text", "inline_scripts": len(texts) if kind == "html" else None, **result}
 
@@ -487,7 +516,7 @@ def start(context: PluginContext) -> list[Any]:
         "scripts-review",
         "Thornhook script review",
         scripts.passive,
-        description="Secrets, vulnerable libraries, exposed source maps and unchecked postMessage handlers in captured scripts.",
+        description="Secrets, DOM-based XSS, vulnerable libraries, exposed source maps and unchecked postMessage handlers in captured scripts.",
     )
     actions = context.actions
     actions.register("scripts-open", "Review script in Thornhook", scripts.open, locations=("history", "flow", "response"))
@@ -501,7 +530,7 @@ def start(context: PluginContext) -> list[Any]:
         return scripts.hosts({})
 
     def scripts_host(host: str) -> dict[str, Any]:
-        """host: a name from scripts_hosts, with its port or not. Endpoints, secrets (masked), DOM sinks, postMessage listeners, libraries and source maps found in one host's scripts."""
+        """host: a name from scripts_hosts, with its port or not. Endpoints, secrets (masked), DOM sinks, flows from what an attacker controls to a sink, postMessage listeners, libraries and source maps found in one host's scripts."""
         return scripts.unseen(host)
 
     def scripts_analyze(flow_id: str) -> dict[str, Any]:
@@ -511,7 +540,7 @@ def start(context: PluginContext) -> list[Any]:
     context.mcp.register_tool("scripts_hosts", scripts_hosts, description="Hosts whose captured scripts were reviewed.", read_only=True)
     context.mcp.register_tool("scripts_host", scripts_host, description=(
         "What one host's scripts reveal; host may carry a port or be an address. never_requested lists endpoints that the scripts name and the captured traffic never used: "
-        "often admin, old or half-finished functions, and the first place to look. Also secrets, DOM sinks, libraries, source maps."), read_only=True)
+        "often admin, old or half-finished functions, and the first place to look. Also secrets, libraries, source maps, DOM sinks, and flows: likely DOM-based XSS, where the address or a message reaches a sink."), read_only=True)
     context.mcp.register_tool("scripts_analyze", scripts_analyze, description="Analyze one captured script in full.", read_only=True)
     return []
 
@@ -519,6 +548,6 @@ def start(context: PluginContext) -> list[Any]:
 SPEC = ModuleSpec(
     id="scripts",
     title="Script review",
-    summary="Endpoints, secrets, DOM sinks, vulnerable libraries and source maps in captured JavaScript.",
+    summary="Endpoints, secrets, DOM-based XSS, vulnerable libraries and source maps in captured JavaScript.",
     start=start,
 )

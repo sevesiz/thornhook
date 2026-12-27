@@ -10,9 +10,11 @@ import hashlib
 import json
 import math
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from typing import Any, Iterable, Mapping, Sequence
 
+from .scripts_flows import JOINT, find_flows
 from .scripts_libraries import advisories, find_libraries
 
 SNIPPET = 48
@@ -236,6 +238,36 @@ def find_sinks(text: str, hidden: Hidden) -> dict[str, Any]:
     }
 
 
+_flows_seen: OrderedDict[bytes, dict[str, Any]] = OrderedDict()  # the same bundle comes with every page view
+_flows_lock = threading.Lock()
+
+
+def dom_flows(scripts: str | Sequence[str], hidden: Hidden) -> tuple[list[dict[str, Any]], bool]:
+    """What an attacker controls and where it ends up (scripts_flows), and whether everything was followed.
+
+    hidden: made from the same scripts, joined by JOINT."""
+    lines = isinstance(scripts, str)  # those of a page are read without the markup between them
+    scripts = [scripts] if isinstance(scripts, str) else scripts
+    key = hashlib.sha256(JOINT.join(scripts).encode("utf-8", "replace")).digest()
+    with _flows_lock:
+        found = _flows_seen.get(key)
+    if found is None:
+        found = find_flows(scripts)
+        with _flows_lock:
+            _flows_seen[key] = found
+            while len(_flows_seen) > 200:
+                _flows_seen.popitem(last=False)
+
+    def place(at: int) -> dict[str, Any]:
+        line = {"line": hidden.text.count("\n", 0, at) + 1} if lines else {}
+        return {**line, "snippet": hidden.snippet(at, at + 24)}
+
+    return [{
+        **{name: flow[name] for name in ("source", "sink", "kind", "severity", "confidence", "notes")},
+        "from": place(flow["source_at"]), "to": place(flow["sink_at"]), "steps": [place(at) for at in flow["steps"]],
+    } for flow in found["flows"]], found["complete"]
+
+
 def source_map_reference(text: str, headers: Sequence[Sequence[str]] = ()) -> str | None:
     for name, value in headers:
         if str(name).lower() in ("sourcemap", "x-sourcemap"):
@@ -267,15 +299,17 @@ def source_map(text: str) -> dict[str, Any] | None:
     }
 
 
-def analyze_text(text: str, database: Mapping[str, Any], addresses: Iterable[str] = ()) -> dict[str, Any]:
-    """addresses: where the script is from, or where a page loads its scripts from."""
+def analyze_text(scripts: str | Sequence[str], database: Mapping[str, Any], addresses: Iterable[str] = ()) -> dict[str, Any]:
+    """scripts: a script file, or a list with those of a page. addresses: where the script is from, or where a page loads its scripts from."""
+    text = scripts if isinstance(scripts, str) else JOINT.join(scripts)
     libraries = find_libraries(text, database, addresses)
     secrets, hidden = find_secrets(text)
+    flows, complete = dom_flows(scripts, hidden)
     return {
         "bytes": len(text),
         "secrets": secrets,
         "endpoints": find_endpoints(text, hidden),
-        "dom": find_sinks(text, hidden),
+        "dom": {**find_sinks(text, hidden), "flows": flows, "flows_complete": complete},
         "libraries": libraries,
         "advisories": advisories(libraries, database),
         "source_map": source_map_reference(text),
