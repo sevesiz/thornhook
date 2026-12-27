@@ -380,3 +380,19 @@ async def test_a_stopped_rule_does_not_block_the_next_one() -> None:
         await task
     assert "stopped" in rules.progress({"flow_id": "f"})["tries"]["git"]["error"]
     await rules.attempt({"rule": "other", "flow_id": "f"})
+
+
+@pytest.mark.asyncio
+async def test_a_trial_whose_scan_never_began_does_not_block_the_next() -> None:
+    rules, _ = make(GIT, lambda *_: (404, [], b""))
+
+    async def start(*_a: Any, **_k: Any) -> dict[str, Any]:
+        return {"total": 1}
+
+    rules.context.scanner = SimpleNamespace(start=start)
+    await rules.attempt({"rule": "git", "flow_id": "f"})
+    with pytest.raises(rules_module.RulesError, match="still running"):
+        await rules.attempt({"rule": "git", "flow_id": "f"})
+    rules.tries[("git", "f")]["queued"] -= 60
+    assert "before it began" in rules.progress({"flow_id": "f"})["tries"]["git"]["error"]
+    assert (await rules.attempt({"rule": "git", "flow_id": "f"}))["tries"]["git"]["error"] is None

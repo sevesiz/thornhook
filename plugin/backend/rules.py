@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIssue
 
+from .checks import settle
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
 from .common_replay import decompressed, ended_login, replay_send, stored_request, unanswered, with_cache_buster
 from .rules_logic import (
@@ -140,6 +141,8 @@ class Rules:
     async def _tracked(self, check: str, scan: ActiveScanContext, work: Any) -> list[ScanIssue]:
         flow_id = str(scan.request.get("flow_id") or "")
         entry = self.tries.get((self.only.get((check, flow_id), ""), flow_id))
+        if entry is not None:
+            entry["begun"] = True
         BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
         issues: list[ScanIssue] = []
         try:
@@ -291,7 +294,8 @@ class Rules:
         if problem:
             raise RulesError(problem)
         check = REQUEST_CHECK if rule["type"] == "request" else INPUT_CHECK
-        if (check, str(flow_id)) in self.only:
+        holder = self.tries.get((self.only.get((check, str(flow_id)), ""), str(flow_id)))
+        if holder is not None and not settle(holder).get("over"):
             raise RulesError("another rule is still running on this request")
         self.tries.pop(key, None)
         self.tries[key] = entry
@@ -300,6 +304,10 @@ class Rules:
             job = await self.context.scanner.start(
                 check, str(flow_id), concurrency=2, requests_per_second=await self.pacer.rate())
             entry["total"] = int(job.get("total") or 1)
+            entry["queued"] = time.monotonic()
+        except asyncio.CancelledError:  # the caller did not wait for it
+            entry.update(started=True, queued=time.monotonic())
+            raise
         except Exception as exc:
             entry.update(error=str(exc) or type(exc).__name__, over=True)
         entry["started"] = True
@@ -310,7 +318,7 @@ class Rules:
         return self.progress({"flow_id": flow_id})
 
     def progress(self, event: Mapping[str, Any]) -> dict[str, Any]:
-        return {"tries": {rule: dict(entry) for (rule, flow_id), entry in self.tries.items() if flow_id == event.get("flow_id")}}
+        return {"tries": {rule: dict(settle(entry)) for (rule, flow_id), entry in self.tries.items() if flow_id == event.get("flow_id")}}
 
 
 def start(context: PluginContext) -> list[Any]:

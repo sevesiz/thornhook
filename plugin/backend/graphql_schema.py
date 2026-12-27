@@ -195,8 +195,15 @@ def operation(schema: Mapping[str, Any], kind: str, name: str, depth: int = 2) -
                 if inner:
                     lines += [f"{pad}{child} {{", *inner, f"{pad}}}"]
         if entry.get("kind") == "UNION" and level > 1:
+            # Fields of the same name must have the same type in every member: others get a name of their own.
+            seen: dict[str, str] = {}
             for member in entry.get("possible", [])[:10]:
                 inner = select(member, level - 1, (*path, member))
+                fields = schema["types"].get(member, {}).get("fields", {})
+                for i, line in enumerate(inner):
+                    child = line[len(pad) + 2:].partition(" ")[0]
+                    if child in fields and seen.setdefault(child, fields[child]["type"]) != fields[child]["type"]:
+                        inner[i] = f"{pad}  {member}_{child}: {line[len(pad) + 2:]}"
                 if inner:
                     lines += [f"{pad}... on {member} {{", *inner, f"{pad}}}"]
         return lines
@@ -205,7 +212,9 @@ def operation(schema: Mapping[str, Any], kind: str, name: str, depth: int = 2) -
     args = field.get("args", {})
     head = f"{kind} {name[0].upper()}{name[1:]}"
     if args:
-        head += "(" + ", ".join(f"${a}: {spec['type']}" for a, spec in args.items()) + ")"
+        head += "(" + ", ".join(
+            # Left out of the variables, so it must not be required: the server then uses its default.
+            f"${a}: {spec['type'].removesuffix('!') if 'default' in spec else spec['type']}" for a, spec in args.items()) + ")"
     call = name + ("(" + ", ".join(f"{a}: ${a}" for a in args) + ")" if args else "")
     if schema["types"].get(target, {}).get("kind", "SCALAR") in _LEAVES:
         text = f"{head} {{\n  {call}\n}}"

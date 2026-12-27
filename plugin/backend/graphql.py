@@ -40,7 +40,8 @@ ENDPOINTS_KEY = "graphql.endpoints"
 CHECK = "graphql-check"
 MAX_ENDPOINTS = 50
 MAX_STORED = 900_000
-MAX_SHOWN = 200_000
+MAX_SHOWN = 100_000
+MAX_LISTED = 400  # operations in one answer; a result may hold 1 MiB
 ALIASES = 100
 NOOP_MUTATION = "mutation{__typename}"
 
@@ -74,6 +75,7 @@ class Graphql:
         self.pacer = pacer
         self.send = send or (lambda *args: replay_send(*args, source="replay"))
         self.job: dict[str, Any] | None = None  # what the tab last asked for
+        self.listed: tuple[str, list[dict[str, Any]]] = ("", [])  # a stored schema and its operations
         self.looked: dict[str, list[ScanIssue]] = {}  # found from the tab, for the scan job to record
 
     # -- requests ------------------------------------------------------------------------
@@ -168,8 +170,20 @@ class Graphql:
     def view(self, event: Mapping[str, Any]) -> dict[str, Any]:
         known = self.context.storage.get(ENDPOINTS_KEY, [])
         endpoint = event.get("endpoint")
+        found = self._roots(endpoint) if any(e["endpoint"] == endpoint for e in known) else []
+        wanted = str(event.get("search") or "").strip().lower()
+        shown = [r for r in found if wanted in f"{r['kind']} {r['signature']} {' '.join(r['notable'])}".lower()] if wanted else found
         return {"endpoints": known, "endpoint": endpoint, "job": self.job,
-                "roots": roots(self.schema(endpoint)) if any(e["endpoint"] == endpoint for e in known) else []}
+                "roots": shown[:MAX_LISTED], "matched": len(shown), "total": len(found)}
+
+    def _roots(self, endpoint: Any) -> list[dict[str, Any]]:
+        packed = self.context.storage.get(_key(str(endpoint)), None)
+        if packed is None:
+            raise GraphqlError("no schema loaded for that endpoint")
+        listed = self.listed
+        if listed[0] != packed:  # the tab asks again and again while a request runs
+            listed = self.listed = (packed, roots(_unpack(packed)))
+        return listed[1]
 
     def write(self, event: Mapping[str, Any]) -> dict[str, Any]:
         depth = event.get("depth", 2)
@@ -250,9 +264,19 @@ class Graphql:
     # -- the check ---------------------------------------------------------------------------------
 
     async def _look(self, item: Mapping[str, Any]) -> tuple[list[ScanIssue], list[str]]:
-        endpoint = item["endpoint"]
         issues: list[ScanIssue] = []
         notes: list[str] = []
+        try:
+            await self._ask_all(item, issues, notes)
+        except (Throttled, PluginApiError, OSError) as exc:  # OSError: also a timeout
+            if not issues:
+                raise
+            notes.append(f"the check stopped early, so more may be open: {exc or 'no answer in time'}")
+        return issues, notes
+
+    async def _ask_all(self, item: Mapping[str, Any], issues: list[ScanIssue], notes: list[str]) -> None:
+        """Adds to issues and notes as it goes: a refusal later does not take them along."""
+        endpoint = item["endpoint"]
 
         def found(kind: str, title: str, severity: Any, detail: str, remediation: str, confidence: Any = "certain") -> None:
             issues.append(ScanIssue(title=title, severity=severity, confidence=confidence, detail=detail, remediation=remediation,
@@ -263,7 +287,8 @@ class Graphql:
 
         _, answer = await self._post(item, {"query": "query{__typename}"})
         if not isinstance(data(answer).get("__typename"), str):
-            return [], ["the endpoint did not run a plain query sent as JSON (it may accept stored queries only), so nothing was checked"]
+            notes.append("the endpoint did not run a plain query sent as JSON (it may accept stored queries only), so nothing was checked")
+            return
 
         _, answer = await self._post(item, {"query": "query{__schema{queryType{name}}}"})
         if data(answer).get("__schema"):
@@ -293,13 +318,13 @@ class Graphql:
         names = {h[0].lower() for h in item["headers"]}
         if "cookie" not in names or "authorization" in names:
             notes.append("cross-site requests were not checked: the request does not log in with a cookie alone")
-            return issues, notes
+            return
         bare = {**item, "headers": [h for h in item["headers"] if h[0].lower() in ("host", "cookie", "user-agent", "accept")]
                 + [["Origin", "https://thornhook.example"]]}
         _, answer = await self._post(item, {"query": NOOP_MUTATION})
         if not isinstance(data(answer).get("__typename"), str):
             notes.append("cross-site requests were not checked: the endpoint has no mutations, or refuses an empty one")
-            return issues, notes
+            return
         ways = []
         _, answer = await self._get(bare, NOOP_MUTATION)
         if data(answer).get("__typename"):
@@ -316,7 +341,6 @@ class Graphql:
                   "permission for. Another site can then act as the visitor, as far as the cookie's SameSite attribute lets it be sent. "
                   "Tested with an empty mutation.",
                   "Accept mutations only as application/json, and check the Origin header or a CSRF token.", "firm")
-        return issues, notes
 
     async def check(self, scan: ActiveScanContext) -> list[ScanIssue]:
         flow_id = str(scan.request.get("flow_id") or "")
@@ -352,10 +376,11 @@ def start(context: PluginContext) -> list[Any]:
         except GraphqlError as exc:
             raise GraphqlError(f"{exc}. A shorter question may still be answered: try graphql_query with {{ __schema {{ types {{ name fields {{ name }} }} }} }}") from exc
 
-    def graphql_operations(endpoint: str = "") -> dict[str, Any]:
-        """Endpoints with a loaded schema, and the queries and mutations of one of them."""
-        view = graphql.view({"endpoint": endpoint})
-        return {"endpoints": view["endpoints"], "operations": view["roots"]}
+    def graphql_operations(endpoint: str = "", search: str = "") -> dict[str, Any]:
+        """Endpoints with a loaded schema, and the queries and mutations of one of them.
+        At most 400 are listed: search narrows them by name, argument or type."""
+        view = graphql.view({"endpoint": endpoint, "search": search})
+        return {"endpoints": view["endpoints"], "operations": view["roots"], "matched": view["matched"], "total": view["total"]}
 
     def graphql_write(endpoint: str, kind: str, name: str, depth: int = 2) -> dict[str, Any]:
         """Write a query or mutation from the schema, with sample variables. Sends nothing."""

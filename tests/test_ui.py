@@ -139,3 +139,24 @@ def test_a_sample_that_is_too_small_shows_no_estimate() -> None:
       return page.$('sequencer').textContent;
     """)
     assert "NOT ENOUGH TOKENS" in out and "111 bits" not in out
+
+
+def test_graphql_operations_are_searched_in_the_engine() -> None:
+    out = run("""
+      const asked = [];
+      const all = Array.from({ length: 900 }, (_, i) => ({ kind: 'query', name: `op${i}`, signature: `op${i}: Int`, deprecated: false, notable: [] }));
+      const page = boot({ 'graphql-describe': () => ({ flow_id: 'f', endpoint: 'http://a/graphql', graphql: true }),
+        'graphql-view': async (c) => {
+          asked.push(c.search);
+          if (c.search === 'op8') await sleep(150);  // the older answer comes last
+          const found = all.filter((r) => r.name.includes(c.search));
+          return { endpoints: [], job: null, roots: found.slice(0, 400), matched: found.length, total: 900 };
+        } });
+      page.nav('graphql'); await page.w.ThornhookGraphql.select('f'); await sleep(20);
+      const state = () => [page.$('gq-count').textContent, page.$('gq-roots').children.length];
+      const type = (text) => { page.$('gq-filter').value = text; page.$('gq-filter').dispatchEvent(new page.w.Event('input')); };
+      const first = state();
+      type('op8'); await sleep(260); type('op899'); await sleep(450);
+      return { first, last: state(), asked: asked.slice(-2) };
+    """)
+    assert out == {"first": ["900 of 900, the first 400 shown", 400], "last": ["1 of 900", 1], "asked": ["op8", "op899"]}

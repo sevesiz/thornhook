@@ -518,3 +518,24 @@ async def test_a_sweep_answers_within_its_time(monkeypatch) -> None:
     out = await checks.sweep(["a", "b", "c"], [])
     assert time.monotonic() - started < 2 and set(out["not_scanned"]) == {"a", "b", "c"}
     assert "time" in out["not_scanned"]["c"]
+
+
+@pytest.mark.asyncio
+async def test_a_check_whose_scan_never_began_can_be_started_again() -> None:
+    checks, _, _ = make(lambda *_: (200, [], FRONT))
+    started = []
+
+    async def start(check_id: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+        started.append(check_id)
+        return {"total": 3}
+
+    checks.context.scanner = SimpleNamespace(start=start)
+    event = {"flow_id": "f1", "checks": ["check-cors"]}
+    await checks.begin(event)
+    await checks.begin(event)
+    assert len(started) == 1
+    checks.runs[("check-cors", "f1")]["queued"] -= 60
+    run = checks.status({})["runs"][0]
+    assert run["over"] and "before it began" in run["error"]
+    await checks.begin(event)
+    assert len(started) == 2

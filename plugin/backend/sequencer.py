@@ -13,12 +13,14 @@ Three ways to get a sample, then one analysis (see sequencer_analysis.py):
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext
 
+from .checks import BEGIN_WITHIN
 from .common_pace import Pacer, shared_pacer
 from .sequencer_analysis import SampleError, analyze as analyze_sample
 from .sequencer_extract import candidates, extract, needs_body, validate
@@ -46,6 +48,14 @@ class LiveCapture:
     done: bool = False
     error: str | None = None
     job: Mapping[str, Any] | None = None
+    begun: bool = False
+    queued: float = math.inf  # when the scan job was started
+
+    def settle(self) -> LiveCapture:
+        """End a capture whose scan job was stopped before it reached the check: nothing else would."""
+        if not self.begun and not self.done and time.monotonic() - self.queued > BEGIN_WITHIN:
+            self.done, self.error = True, "the scan was stopped before it began"
+        return self
 
 
 def _int(value: Any, name: str, low: int, high: int, default: int) -> int:
@@ -151,7 +161,7 @@ class Sequencer:
         flow_id = _flow_id(event)
         location = validate(event.get("token_location") or {})
         current = self.live.get(flow_id)
-        if current is not None and not current.done:
+        if current is not None and not current.settle().done:
             raise SequencerError("a live capture is already running for this request")
         capture = LiveCapture(
             location=location,
@@ -166,24 +176,29 @@ class Sequencer:
             capture.job = dict(await self.context.scanner.start(
                 LIVE_CHECK, flow_id, concurrency=capture.concurrency, requests_per_second=float(rate),
             ))
+        except asyncio.CancelledError:  # the caller did not wait for it
+            raise
         except Exception:
             self.live.pop(flow_id, None)
             raise
+        finally:
+            capture.queued = time.monotonic()
         return self._live_state(capture)
 
     def live_status(self, event: Mapping[str, Any]) -> dict[str, Any]:
         capture = self.live.get(_flow_id(event))
         if capture is None:
             raise SequencerError("no live capture for this request")
-        return {**self._live_state(capture), "tokens": list(capture.tokens)}
+        return {**self._live_state(capture.settle()), "tokens": list(capture.tokens)}
 
     # -- the request-level active check behind live capture --------------------
 
     async def live_check(self, scan: ActiveScanContext) -> None:
         capture = self.live.get(str(scan.request.get("flow_id") or ""))
-        if capture is None or capture.done:
+        if capture is None or capture.done or capture.begun:
             # Started from the Scanner without the Thornhook tab: nothing to do.
             return None
+        capture.begun = True
         pending = capture.target
         lock = asyncio.Lock()
 
@@ -208,6 +223,9 @@ class Sequencer:
 
         try:
             await asyncio.gather(*(worker() for _ in range(capture.concurrency)))
+        except asyncio.CancelledError:
+            capture.error = "the scan was stopped"
+            raise
         finally:
             capture.done = True
         return None

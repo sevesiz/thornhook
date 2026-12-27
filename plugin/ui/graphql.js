@@ -4,6 +4,9 @@ const { invoke } = window.Thornhook;
 const $ = (id) => document.getElementById(id);
 let request = null; // the captured request in use
 let roots = [];
+let counts = { matched: 0, total: 0 };
+let asked = 0; // the newest question; answers to older ones are dropped
+let typing = null;
 let timer = null;
 
 function element(tag, props = {}, ...children) {
@@ -17,10 +20,8 @@ function fail(reason) {
 }
 
 function showRoots() {
-  const wanted = $('gq-filter').value.trim().toLowerCase();
-  const shown = roots.filter((r) => `${r.kind} ${r.signature} ${r.notable.join(' ')}`.toLowerCase().includes(wanted));
-  $('gq-count').textContent = roots.length ? `${shown.length} of ${roots.length}` : '';
-  $('gq-roots').replaceChildren(...shown.slice(0, 400).map((r) => {
+  $('gq-count').textContent = counts.total ? `${counts.matched} of ${counts.total}${roots.length < counts.matched ? `, the first ${roots.length} shown` : ''}` : '';
+  $('gq-roots').replaceChildren(...roots.map((r) => {
     const button = element('button', { type: 'button', className: 'link mono', textContent: r.name });
     button.addEventListener('click', () => write(r));
     return element('li', { title: r.signature },
@@ -80,13 +81,16 @@ async function poll() {
 }
 
 async function refresh() {
-  const view = await invoke('graphql-view', { endpoint: request?.endpoint });
+  const turn = ++asked;
+  const view = await invoke('graphql-view', { endpoint: request?.endpoint, search: $('gq-filter').value });
+  if (turn !== asked) return;
   const select = $('gq-endpoints');
   select.replaceChildren(element('option', { value: '', textContent: view.endpoints.length ? 'Loaded schemas...' : 'No schemas yet' }),
     ...view.endpoints.map((e) => element('option', { value: e.flow_id, textContent: e.endpoint, selected: e.endpoint === request?.endpoint })));
-  const before = roots.length;
+  const before = JSON.stringify([roots, counts]);
   roots = view.roots;
-  if (roots.length !== before || !$('gq-roots').children.length) showRoots();
+  counts = { matched: view.matched, total: view.total };
+  if (JSON.stringify([roots, counts]) !== before) showRoots();
   showJob(view.job);
 }
 
@@ -96,8 +100,9 @@ async function select(flowId) {
     request = await invoke('graphql-describe', { flow_id: flowId });
     $('gq-endpoint').textContent = request.endpoint + (request.graphql ? '' : ' (this request does not look like GraphQL)');
     roots = [];
-    await refresh();
+    counts = { matched: 0, total: 0 };
     showRoots();
+    await refresh();
   } catch (reason) {
     fail(reason);
   }
@@ -135,14 +140,16 @@ $('gq-query').addEventListener('input', () => {
 });
 $('gq-load').addEventListener('click', () => start({ what: 'schema' }));
 $('gq-check').addEventListener('click', () => start({ what: 'check' }));
-$('gq-filter').addEventListener('input', showRoots);
+$('gq-filter').addEventListener('input', () => {
+  clearTimeout(typing);
+  typing = setTimeout(() => refresh().catch(fail), 200);
+});
 $('gq-endpoints').addEventListener('change', (event) => { if (event.target.value) void select(event.target.value); });
 $('gq-import').addEventListener('click', async () => {
   fail(null);
   try {
-    roots = (await invoke('graphql-import', { flow_id: request.flow_id, text: $('gq-paste').value })).roots;
+    await invoke('graphql-import', { flow_id: request.flow_id, text: $('gq-paste').value });
     $('gq-paste').value = '';
-    showRoots();
     await refresh();
   } catch (reason) {
     fail(reason);

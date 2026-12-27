@@ -16,6 +16,7 @@ project's Thornhook rate (common_pace.py).
 from __future__ import annotations
 
 import asyncio
+import math
 import secrets
 import time
 from collections import OrderedDict
@@ -78,6 +79,16 @@ def usable(before: int | None, answers: list[Any], worst: int = GATEWAY) -> None
         raise ChecksError(reason)
 
 
+BEGIN_WITHIN = 10.0  # seconds; the engine starts a scan job at once
+
+
+def settle(run: dict[str, Any]) -> dict[str, Any]:
+    """End a run whose scan job was stopped before it reached the check: nothing else would."""
+    if not run.get("begun") and not run.get("over") and time.monotonic() - run.get("queued", math.inf) > BEGIN_WITHIN:
+        run.update(error="the scan was stopped before it began", over=True)
+    return run
+
+
 def running(run: Mapping[str, Any]) -> bool:
     """Whether results can still come in; an error on one input does not end a run."""
     return not run.get("over") and run["done"] < run["total"]
@@ -128,6 +139,8 @@ class Checks:
 
         async def run(scan: ActiveScanContext) -> list[ScanIssue]:
             entry = self.runs.get((check_id, str(scan.request.get("flow_id") or "")))
+            if entry is not None:
+                entry["begun"] = True
             BY_AGENT.set(bool(entry and entry.get("agent")))  # the scan job is a task of its own
             try:
                 issues = await handler(scan)
@@ -343,7 +356,7 @@ class Checks:
         for check_id in wanted:
             key = (check_id, flow_id)
             before = self.runs.get(key)
-            if before is not None and running(before):
+            if before is not None and running(settle(before)):
                 continue
             # Listed before the job starts: it can finish before start() returns.
             entry = {"check": check_id, "title": known[check_id][1], "flow_id": flow_id, "url": about["url"],
@@ -354,6 +367,10 @@ class Checks:
                 job = await self.context.scanner.start(
                     check_id, flow_id, concurrency=2, requests_per_second=await self.pacer.rate())
                 entry["total"] = int(job.get("total") or 1)
+                entry["queued"] = time.monotonic()
+            except asyncio.CancelledError:  # the caller did not wait for it
+                entry["queued"] = time.monotonic()
+                raise
             except Exception as exc:  # no insertion points, out of scope, scanner off
                 entry.update(error=str(exc) or type(exc).__name__, over=True)
         while len(self.runs) > MAX_RUNS:
@@ -416,7 +433,7 @@ class Checks:
 
     async def outcome(self, wait: float, flow_ids: set[str] | None = None) -> dict[str, Any]:
         def runs() -> list[dict[str, Any]]:
-            return [r for r in self.runs.values() if flow_ids is None or r["flow_id"] in flow_ids]
+            return [settle(r) for r in self.runs.values() if flow_ids is None or r["flow_id"] in flow_ids]
 
         end = time.monotonic() + wait
         while time.monotonic() < end and any(running(r) for r in runs()):
@@ -431,7 +448,7 @@ class Checks:
         }
 
     def status(self, _event: Mapping[str, Any]) -> dict[str, Any]:
-        return {"runs": [dict(run) for run in reversed(self.runs.values())]}
+        return {"runs": [dict(settle(run)) for run in reversed(self.runs.values())]}
 
 
 # id, title, about, request level

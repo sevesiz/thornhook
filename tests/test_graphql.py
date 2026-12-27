@@ -273,3 +273,76 @@ def test_recognizing_a_request_takes_no_time() -> None:
     assert not gs.is_graphql("POST", "/x", "", json.dumps({"query": "# \n" * 20_000 + "x"}).encode())
     assert time.monotonic() - start < 0.5
     assert gs.is_graphql("POST", "/x", "", json.dumps({"query": "## a\r\n#b\n\n  mutation { x }"}).encode())
+
+
+def test_an_argument_with_a_default_may_be_left_out() -> None:
+    schema = {"query": "Q", "mutation": None, "types": {"Q": {"kind": "OBJECT", "fields": {"list": {"type": "String", "args": {
+        "first": {"type": "Int!", "default": True}, "tags": {"type": "[String!]!", "default": True}, "id": {"type": "ID!"}, "q": {"type": "String"}}}}}}}
+    made = gs.operation(schema, "query", "list")
+    assert made["query"].startswith("query List($first: Int, $tags: [String!], $id: ID!, $q: String)") and made["variables"] == {"id": "1"}
+
+
+def test_fields_of_a_union_with_the_same_name_do_not_collide() -> None:
+    def kind(**fields: str) -> dict[str, Any]:
+        return {"kind": "OBJECT", "fields": {k: {"type": v} for k, v in fields.items()}}
+
+    schema = {"query": "Q", "mutation": None, "types": {
+        "Q": kind(find="[Hit]"), "Hit": {"kind": "UNION", "possible": ["Post", "User"]}, "String": {"kind": "SCALAR"}, "Int": {"kind": "SCALAR"},
+        "Post": kind(id="Int", title="String!", by="User"), "User": kind(id="String", title="String", by="Meta", age="Int"), "Meta": kind(id="Int")}}
+    query = gs.operation(schema, "query", "find", 3)["query"]
+    post, user = query.split("... on User {")
+    assert "\n      id\n      title\n" in post and "      by {" in post
+    assert "      User_id: id\n      User_title: title\n      User_by: by {\n        id\n" in user and "\n      age\n" in user
+
+
+def _large(count: int) -> dict[str, Any]:
+    text = {"kind": "SCALAR", "name": "String"}
+    fields = [{"name": f"operation{i}", "type": text, "args": [{"name": f"argument{n}_{i}", "type": text} for n in range(12)]} for i in range(count)]
+    return {"__schema": {"queryType": {"name": "Q"}, "types": [{"name": "Q", "kind": "OBJECT", "fields": fields}, {"name": "String", "kind": "SCALAR"}]}}
+
+
+@pytest.mark.asyncio
+async def test_a_large_schema_can_be_shown_and_searched(host) -> None:
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    host.store.upsert(FlowRecord(id="g", method="POST", scheme="http", host="app.test", port=80, path="/graphql", started_at=1.0, status_code=200, request_body=b'{"query":"{a}"}'))
+
+    async def invoke(name: str, **payload: Any) -> Any:
+        return await host.registry.invoke_action(f"{PLUGIN_ID}.{name}", {"location": "plugin", **payload})
+
+    view = await invoke("graphql-import", flow_id="g", text=json.dumps(_large(5000)))
+    assert (view["total"], view["matched"], len(view["roots"])) == (5000, 5000, 400)
+    found = await invoke("graphql-view", endpoint="http://app.test/graphql", search=" ARGUMENT3_4321:")
+    assert [r["name"] for r in found["roots"]] == ["operation4321"] and (found["total"], found["matched"]) == (5000, 1)
+    tool = next(i for k, i in host.registry._items["mcp_tools"].items() if k.endswith("graphql_operations")).handler.callback
+    out = tool(endpoint="http://app.test/graphql", search="operation49")
+    assert len(out["operations"]) == out["matched"] == 111 and out["total"] == 5000
+
+
+@pytest.mark.asyncio
+async def test_a_long_answer_fits_into_a_result() -> None:
+    graphql, _, _ = make()
+
+    async def send(*_: Any) -> Any:
+        return 200, [], json.dumps({"data": ["\U0001f600" * 50] * 5000}).encode(), "n"
+
+    graphql.send = send
+    out = await graphql.run("f", "{a}", {})
+    assert "cut" in out["text"] and 100_000 < len(json.dumps(out, ensure_ascii=False).encode()) < 500_000
+
+
+@pytest.mark.asyncio
+async def test_a_check_cut_short_keeps_what_it_found() -> None:
+    graphql, _, _ = make()
+    inner, sent = graphql.send, []
+
+    async def send(*args: Any) -> Any:
+        sent.append(1)
+        if len(sent) == 4:
+            raise module.Throttled("the server answered 429 (too busy) 3 times; not tested")
+        return await inner(*args)
+
+    graphql.send = send
+    issues, notes = await graphql._look(graphql._template("f"))
+    assert [i.title for i in issues][:1] == ["GraphQL introspection is enabled"] and "stopped early" in notes[-1]

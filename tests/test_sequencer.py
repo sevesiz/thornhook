@@ -9,6 +9,7 @@ import secrets
 import sys
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -357,3 +358,43 @@ def test_fixed_bits_do_not_fail_fips() -> None:
     rng = _random(5)
     report = analysis.analyze([str(uuid.UUID(bytes=rng.randbytes(16), version=4)) for _ in range(2000)])
     assert report["fips"]["blocks"] == 12 and all(passed >= 11 for passed in report["fips"]["passed"].values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut_off", [False, True])
+async def test_a_capture_whose_scan_never_began_can_be_started_again(cut_off: bool) -> None:
+    _LiveCapture, Sequencer = _sequencer()
+
+    async def start(*_a: Any, **_k: Any) -> dict[str, Any]:
+        if cut_off:
+            raise asyncio.CancelledError  # the action took too long
+        return {"id": "j"}  # and the person stops the job at once
+
+    sequencer = Sequencer(SimpleNamespace(scanner=SimpleNamespace(start=start)), FREE)
+    event = {"flow_id": "flow-1", "token_location": {"kind": "cookie", "name": "SID"}}
+    for _ in range(2):
+        try:
+            await sequencer.live_start(event)
+        except asyncio.CancelledError:
+            assert cut_off
+        assert not sequencer.live_status(event)["done"]
+        with pytest.raises(Exception, match="already running"):
+            await sequencer.live_start(event)
+        sequencer.live["flow-1"].queued -= 60
+    state = sequencer.live_status(event)
+    assert state["done"] and "before it began" in state["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_capture_says_so_and_runs_once() -> None:
+    LiveCapture, Sequencer = _sequencer()
+    sequencer = Sequencer(None, FREE)
+    capture = sequencer.live["flow-1"] = LiveCapture(location={"kind": "cookie", "name": "SID"}, target=40, concurrency=2)
+    scan = FakeScan([secrets.token_hex(8) for _ in range(100)])
+    first = asyncio.ensure_future(sequencer.live_check(scan))
+    await asyncio.sleep(0)
+    other = FakeScan([])
+    assert await sequencer.live_check(other) is None and other.sent == 0
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert capture.done and capture.error == "the scan was stopped"
