@@ -13,6 +13,7 @@ are left alone: they carry other users' credentials on purpose.
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from typing import Any, Mapping
@@ -28,6 +29,9 @@ RULES_KEY = "session.rules"
 MARK = "thornhook.session"
 AUTHZ_MARK = "thornhook.authz"
 LOGIN_GAP = 10.0  # at most one automatic login per rule in this many seconds
+LONGEST_LOGIN_GAP = 600.0  # the gap doubles up to this while logins do not help
+MAX_REFUSED_LOGINS = 3  # in a row; more could lock the account
+MAX_WORKED = 500
 MAX_RULES = 20
 
 
@@ -51,6 +55,9 @@ class Session:
         # tasks.create returns a Disposable, not a Task, so track running logins here.
         self.logging_in: set[str] = set()
         self.last_login: dict[str, float] = {}
+        self.unhelpful: dict[str, int] = {}  # automatic logins since one was seen to work
+        self.refusals: dict[str, int] = {}
+        self.worked: dict[str, set[str]] = {}  # what was answered as logged in since the last login
 
     # -- rules ----------------------------------------------------------------------
 
@@ -81,6 +88,7 @@ class Session:
         self.context.storage.set(RULES_KEY, rules)
         self._rules = rules
         self.refused.clear()
+        self._login_afresh()
         for rule in rules:
             self._forget_what_changed(before.get(rule["id"]), rule)
         for rule_id in list(self.state):
@@ -88,6 +96,11 @@ class Session:
                 self.state.pop(rule_id)
         self._event(None, f"saved {len(rules)} rule(s)")
         return self.view({})
+
+    def _login_afresh(self, rule_id: str | None = None) -> None:
+        """The person did something about it: automatic logins may try again at once."""
+        for counts in (self.last_login, self.unhelpful, self.refusals, self.worked):
+            counts.clear() if rule_id is None else counts.pop(rule_id, None)
 
     def _forget_what_changed(self, old: Mapping[str, Any] | None, new: Mapping[str, Any]) -> None:
         """A session belongs to the hosts it was learned from, a value to its pattern."""
@@ -164,26 +177,38 @@ class Session:
             changed = learn(rule, state, headers, body)
             if changed and not flow.metadata.get(MARK):
                 self._event(rule["id"], f"learned {', '.join(changed)} from {request.method} {request.path}")
-            if (
-                tool in rule["tools"] and not flow.metadata.get(MARK) and rule["login"]
-                and expired(rule, response.status_code, headers, body)
-            ):
-                self._login_soon(rule)
+            if tool in rule["tools"] and not flow.metadata.get(MARK) and rule["login"]:
+                asked = f"{request.method} {request.path.partition('?')[0]}"
+                if expired(rule, response.status_code, headers, body):
+                    self._login_soon(rule, asked)
+                elif len(worked := self.worked.setdefault(rule["id"], set())) < MAX_WORKED:
+                    worked.add(asked)
 
-    def _login_soon(self, rule: Mapping[str, Any]) -> None:
+    def _login_soon(self, rule: Mapping[str, Any], asked: str) -> None:
         rule_id = rule["id"]
         if rule_id in self.logging_in:
             return
-        if time.monotonic() - self.last_login.get(rule_id, -LOGIN_GAP) < LOGIN_GAP:
+        if asked in self.worked.get(rule_id, ()):  # it was answered since the last login, so that one helped
+            self.unhelpful.pop(rule_id, None)
+            self.refusals.pop(rule_id, None)
+        if self.refusals.get(rule_id, 0) >= MAX_REFUSED_LOGINS:
+            return
+        gap = min(LONGEST_LOGIN_GAP, LOGIN_GAP * 2 ** min(20, max(0, self.unhelpful.get(rule_id, 0) - 1)))
+        if time.monotonic() - self.last_login.get(rule_id, -math.inf) < gap:
             return
         self.last_login[rule_id] = time.monotonic()
+        self.unhelpful[rule_id] = self.unhelpful.get(rule_id, 0) + 1
+        self.worked.pop(rule_id, None)
         self.logging_in.add(rule_id)
         self._event(rule_id, "session expired: logging in again")
         self.context.tasks.create(self._automatic_login(rule_id))
 
     async def _automatic_login(self, rule_id: str) -> None:
         try:
-            await self.login({"rule": rule_id, "wait": True})
+            refused = (await self.login({"rule": rule_id, "wait": True}))["refused"]
+            self.refusals[rule_id] = self.refusals.get(rule_id, 0) + 1 if refused else 0
+            if self.refusals[rule_id] == MAX_REFUSED_LOGINS:
+                self._event(rule_id, f"automatic login stopped after {MAX_REFUSED_LOGINS} refusals: check the login request, then log in by hand or save the rules")
         except SessionError:
             pass  # already recorded as an event
         finally:
@@ -221,7 +246,10 @@ class Session:
         after = self._flat(rule["id"])
         changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
         self._event(rule["id"], f"login answered {status}; learned {', '.join(changed) or 'nothing new'}")
-        return {"status": status, "learned": changed, "flow_id": flow_id}
+        refused = status is not None and ((400 <= status < 500 and status != 429) or expired(rule, status, headers, body))
+        if not event.get("wait") and not refused:
+            self._login_afresh(rule["id"])
+        return {"status": status, "learned": changed, "flow_id": flow_id, "refused": refused}
 
     def _flat(self, rule_id: str) -> dict[str, str]:
         state = self.state.get(rule_id, {})
@@ -233,6 +261,7 @@ class Session:
     def forget(self, event: Mapping[str, Any]) -> dict[str, Any]:
         rule_id = event.get("rule")
         self.state.pop(str(rule_id), None) if rule_id else self.state.clear()
+        self._login_afresh(str(rule_id) if rule_id else None)
         self._event(str(rule_id) if rule_id else None, "forgot the learned session")
         return self.view({})
 

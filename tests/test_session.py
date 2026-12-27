@@ -355,3 +355,78 @@ def test_patterns_that_can_hang_are_refused_and_switched_off_when_stored() -> No
 def test_a_repeat_that_can_end_with_an_empty_round_is_refused(pattern: str) -> None:
     with pytest.raises(rules.RuleError, match="hang"):
         rules.validate_rule({**RULE, "extract": [{"name": "x", "pattern": pattern}]})
+
+
+# --- automatic logins that do not help ----------------------------------------------------------------------
+
+async def _hours(monkeypatch: Any, reply: Any, answer: Any, seconds: int = 3600) -> tuple[Any, list[float]]:
+    """A rule whose tool sends a request every 5 s; answer(path, logins) -> status."""
+    clock, logins = [0.0], []
+    monkeypatch.setattr(session_module.time, "monotonic", lambda: clock[0])
+
+    async def send(*_args: Any):
+        logins.append(clock[0])
+        return reply(len(logins))
+
+    context = Context({"login-flow": LOGIN})
+    session = session_module.Session(context, FREE, send=send)
+    session.save({"rules": [RULE]})
+    while clock[0] < seconds:
+        for path in ("/account", "/public"):
+            session.response(_flow(path=path, status=answer(path, logins, clock[0])))
+        await asyncio.gather(*context.created)
+        context.created.clear()
+        clock[0] += 5
+    return session, logins
+
+
+@pytest.mark.asyncio
+async def test_a_refused_login_is_not_repeated_all_day(monkeypatch) -> None:
+    session, logins = await _hours(monkeypatch, lambda n: (401, [], b"wrong password", "l"), lambda path, *_: 401 if path == "/account" else 200)
+    assert len(logins) == session_module.MAX_REFUSED_LOGINS
+    assert any("stopped" in e["message"] for e in session.view({})["events"])
+    for again in (lambda: session.save({"rules": [RULE]}), lambda: session.forget({"rule": "app"})):
+        before = len(logins)
+        again()
+        session.response(_flow(path="/account", status=401))
+        await asyncio.gather(*session.context.created)
+        session.context.created.clear()
+        assert len(logins) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_login_that_looks_fine_but_does_not_help_slows_down(monkeypatch) -> None:
+    # A refused login often answers 200 with the form and a new anonymous cookie.
+    _, logins = await _hours(monkeypatch, lambda n: (200, [["Set-Cookie", f"sid=anon{n}"]], b"form", "l"),
+                             lambda path, *_: 401 if path == "/account" else 200)
+    assert 3 <= len(logins) <= 12
+
+
+@pytest.mark.asyncio
+async def test_a_login_that_works_is_repeated_whenever_the_session_ends(monkeypatch) -> None:
+    # A session of 60 s.
+    def answer(path: str, logins: list[float], now: float) -> int:
+        return 401 if path == "/account" and (not logins or now - logins[-1] >= 60) else 200
+
+    _, logins = await _hours(monkeypatch, lambda n: (200, [["Set-Cookie", f"sid=s{n}"]], b"", "l"), answer)
+    assert 55 <= len(logins) <= 61
+
+
+@pytest.mark.asyncio
+async def test_a_working_login_that_answers_like_an_expired_one_is_not_stopped(monkeypatch) -> None:
+    def answer(path: str, logins: list[float], now: float) -> int:
+        return 401 if path == "/account" and (not logins or now - logins[-1] >= 60) else 200
+
+    _, logins = await _hours(monkeypatch, lambda n: (302, [["Set-Cookie", f"sid=s{n}"], ["Location", "/login/done"]], b"", "l"), answer)
+    assert len(logins) >= 55
+
+
+@pytest.mark.parametrize("attribute", [
+    "Expires=Thu, 01 Jan 1970 00:00:00 -0000", "Expires=Mon, 01 Jan 0001 00:00:00 -0000", "Expires=Fri, 31 Dec 99999 23:59:59 GMT",
+    "Expires=Fri, 31 Dec 9999 23:59:59 -2359", "Max-Age=²", "Max-Age=" + "9" * 5000, "Expires=", "Max-Age=-"])
+def test_odd_cookie_dates_are_harmless(attribute: str) -> None:
+    rule = rules.validate_rule(RULE)
+    state: dict[str, Any] = {}
+    rules.learn(rule, state, [["Set-Cookie", f"sid=a; {attribute}"], ["Set-Cookie", "other=b"]], b"")
+    assert state["jar"]["other"] == "b"
+    assert ("sid" in state["jar"]) is not ("1970" in attribute or "0001" in attribute)

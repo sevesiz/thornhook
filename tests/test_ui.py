@@ -127,3 +127,15 @@ def test_failures_of_small_buttons_are_shown() -> None:
       return ['az-error', 'ru-error', 'se-error'].map((id) => page.$(id).textContent);
     """)
     assert out == ["not now"] * 3
+
+
+def test_a_sample_that_is_too_small_shows_no_estimate() -> None:
+    out = run("""
+      const page = boot({ 'sequencer-analyze': () => ({ sample: 3, unique: 3, encoding: 'hex', lengths: { min: 32, max: 32 }, fips: null, bits: null,
+        patterns: { findings: [], common_prefix: '', common_suffix: '' }, bits_unavailable: 'x', significance: 0.01,
+        character: { positions: [], entropy_bits: 1, max_entropy_bits: 1, alphabet_size: 16, positions_compared: 0 },
+        verdict: { rating: 'insufficient', estimated_bits: 111, notes: ['n'] } }) });
+      page.nav('sequencer'); page.$('seq-tokens').value = 'a\\nb\\nc'; page.$('seq-analyze').click(); await sleep(40);
+      return page.$('sequencer').textContent;
+    """)
+    assert "NOT ENOUGH TOKENS" in out and "111 bits" not in out

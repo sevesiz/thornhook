@@ -7,7 +7,11 @@ Pure functions, no I/O. Three views of the same sample:
 - bit level: the tokens decoded to bits, and each bit position tested across
   the sample in capture order (monobit and runs tests, NIST SP 800-22 style).
   The number of positions that pass is the effective entropy estimate;
-- FIPS 140-2 on the concatenated bit stream, in 20,000 bit blocks.
+- FIPS 140-2 on the concatenated bit stream, in 20,000 bit blocks, without the
+  positions that never change (the version of a UUID would fail every block).
+
+Positions can each look random and still repeat one another, so the estimate
+is also limited by how many of them are independent.
 
 Plus plain patterns: duplicates, fixed positions, counters and timestamps.
 """
@@ -28,17 +32,22 @@ MAX_TOKENS = 20000
 MAX_TOKEN_LENGTH = 1024
 MAX_SAMPLE_CHARACTERS = 2_000_000  # bounds the bit matrix to a few tens of MB
 FIPS_BLOCK_BITS = 20000
+MIN_RATED = 100  # with fewer tokens only bad news is certain
+SPARE = 20  # tokens beyond the independent ones; by chance once in 2**20 samples
 
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
 _DECIMAL = re.compile(r"^[0-9]+$")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _B64URL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _B64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_BASE62 = re.compile(r"^[A-Za-z0-9]+$")
+_BASE62_SURE = 440  # random base64 of this many characters has one of its two others, but for 1 in a million
 
 ALPHABETS = {
     "hex": "0123456789abcdef",
     "uuid": "0123456789abcdef",
     "decimal": "0123456789",
+    "base62": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
     "base64": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
     "base64url": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
 }
@@ -133,6 +142,8 @@ def detect_encoding(tokens: Sequence[str]) -> str:
     # Letters or digits alone are some other alphabet; decoding them as
     # base64 would give biased bits and understate the entropy.
     mixed = any(c.isupper() for c in seen) and any(c.islower() for c in seen) and any(c.isdigit() for c in seen)
+    if mixed and sum(len(t) for t in tokens) >= _BASE62_SURE and all(_BASE62.match(t) for t in tokens):
+        return "base62"
     for name, pattern in (("base64url", _B64URL), ("base64", _B64)):
         if mixed and all(pattern.match(t) for t in tokens):
             try:
@@ -176,6 +187,35 @@ def to_bits(tokens: Sequence[str], encoding: str) -> tuple[list[list[int]], str 
         [(index[ch] >> (width - 1 - i)) & 1 for ch in t for i in range(width)]
         for t in tokens
     ], None
+
+
+# --- dependence between positions ------------------------------------------------
+
+def independent_bits(bit_tokens: Sequence[Sequence[int]]) -> int | None:
+    """How many bit positions the others can be computed from by XOR, or None
+    when the sample is too small to tell."""
+    rows = [int("".join(map(str, bits)), 2) for bits in bit_tokens[:len(bit_tokens[0]) + SPARE + 1]]
+    basis: dict[int, int] = {}  # highest bit -> row
+    for row in rows[1:]:
+        row ^= rows[0]
+        while row and (top := row.bit_length()) in basis:
+            row ^= basis[top]
+        if row:
+            basis[row.bit_length()] = row
+    return len(basis) if len(rows) - 1 - len(basis) >= SPARE else None
+
+
+def independent_characters(tokens: Sequence[str], positions: Sequence[dict[str, Any]]) -> float:
+    """The entropy of the positions, counting those that always change together once."""
+    seen: set[tuple[int, ...]] = set()
+    total = 0.0
+    for position in positions:
+        names: dict[str, int] = {}
+        shape = tuple(names.setdefault(t[position["index"]], len(names)) for t in tokens)
+        if shape not in seen:
+            seen.add(shape)
+            total += position["entropy_bits"]
+    return total
 
 
 # --- the three views ----------------------------------------------------------
@@ -322,9 +362,12 @@ def _common_prefix(values: Sequence[str]) -> str:
     return first[:size]
 
 
-def verdict(effective_bits: int | None, char_entropy: float, sample: int, findings: list[str]) -> dict[str, Any]:
-    estimate = effective_bits if effective_bits is not None else int(char_entropy)
-    if estimate < 32:
+def verdict(looks_random: int, independent: int | None, at_most: float, sample: int, findings: list[str]) -> dict[str, Any]:
+    """looks_random and independent: bits; at_most: what the format has room for."""
+    estimate = looks_random if independent is None else min(looks_random, independent)
+    if sample < MIN_RATED:
+        rating = "poor" if at_most < 32 else "insufficient"
+    elif estimate < 32:
         rating = "poor"
     elif estimate < 64:
         rating = "weak"
@@ -335,10 +378,12 @@ def verdict(effective_bits: int | None, char_entropy: float, sample: int, findin
     if any("counter" in f or "timestamp" in f or "repeated" in f for f in findings):
         rating = "poor"
     notes = []
-    if sample < 100:
-        notes.append("Fewer than 100 tokens: the tests have little power and the estimate is rough.")
+    if sample < MIN_RATED:
+        notes.append(f"Fewer than {MIN_RATED} tokens: too few to call them random. A generator with a handful of values would look the same.")
     elif sample < 1000:
         notes.append("Under 1,000 tokens: weak patterns may go unnoticed. Collect thousands for a firm result.")
+    if estimate < looks_random:
+        notes.append(f"{looks_random} bits look random one by one, but they depend on each other: only about {estimate} are independent.")
     notes.append(
         "The estimate counts bit positions that look random across this sample. It is an upper bound: "
         "passing these tests does not prove a token is unpredictable."
@@ -363,7 +408,14 @@ def analyze(tokens: Sequence[str], significance: float = 0.01) -> dict[str, Any]
     char = character_level(cleaned, encoding, significance)
     bits, reason = to_bits(cleaned, encoding)
     bit = bit_level(bits, significance) if bits else None
-    stream = [b for token in bits for b in token]
+    changing = [p["index"] for p in bit["positions"] if p["verdict"] != "fixed"] if bit else []
+    stream = [token[i] for token in bits for i in changing]
+    if bit:
+        looks_random, independent, at_most = bit["effective_bits"], independent_bits(bits), bit["bits_per_token"]
+    else:
+        folded = [t.lower() for t in cleaned] if encoding in {"hex", "uuid"} else cleaned
+        looks_random, at_most = int(char["entropy_bits"]), char["max_entropy_bits"]
+        independent = int(independent_characters(folded, char["positions"]))
     pattern = patterns(cleaned, encoding)
     return {
         "sample": len(cleaned),
@@ -376,5 +428,5 @@ def analyze(tokens: Sequence[str], significance: float = 0.01) -> dict[str, Any]
         "bits_unavailable": reason,
         "fips": fips_140_2(stream) if stream else None,
         "patterns": pattern,
-        "verdict": verdict(bit["effective_bits"] if bit else None, char["entropy_bits"], len(cleaned), pattern["findings"]),
+        "verdict": verdict(looks_random, independent, at_most, len(cleaned), pattern["findings"]),
     }

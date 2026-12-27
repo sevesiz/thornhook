@@ -297,3 +297,63 @@ async def test_live_check_without_a_capture_does_nothing() -> None:
     scan = FakeScan([])
     assert await Sequencer(None, FREE).live_check(scan) is None
     assert scan.sent == 0
+
+
+# --- verdicts that were wrong ---------------------------------------------------------------------
+
+BASE62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def _random(seed: int) -> Any:
+    import random
+
+    return random.Random(seed)
+
+
+@pytest.mark.parametrize("count", [3, 10, 99])
+def test_a_few_tokens_get_no_good_rating(count: int) -> None:
+    # A generator with 16 possible tokens looks perfect until one repeats.
+    from hashlib import sha256
+
+    tokens = [sha256(bytes([n])).hexdigest()[:32] for n in range(count)]
+    verdict = analysis.analyze(tokens)["verdict"]
+    assert verdict["rating"] == "insufficient" and "100" in verdict["notes"][0]
+
+
+def test_a_few_tokens_can_still_be_poor() -> None:
+    assert analysis.analyze(["1001", "1002", "1003", "1004"])["verdict"]["rating"] == "poor"
+    assert analysis.analyze(["4f1a", "b07c", "93de"])["verdict"]["rating"] == "poor"  # 16 bits at the very most
+    assert analysis.analyze(["ab" * 16, "cd" * 16, "ab" * 16])["verdict"]["rating"] == "poor"
+
+
+@pytest.mark.parametrize("count", [1000, 5000])
+def test_base62_is_not_taken_for_base64(count: int) -> None:
+    rng = _random(count)
+    report = analysis.analyze(["".join(rng.choices(BASE62, k=32)) for _ in range(count)])
+    assert report["encoding"] == "base62" and report["bits"] is None
+    assert report["verdict"]["rating"] == "good" and 180 <= report["verdict"]["estimated_bits"] <= 190
+
+
+@pytest.mark.parametrize("make", [
+    lambda rng: rng.randbytes(4).hex() * 4,
+    lambda rng: (lambda a, b: a.hex() + b.hex() + bytes(x ^ y for x, y in zip(a, b)).hex() * 2)(rng.randbytes(2), rng.randbytes(2)),
+    lambda rng: "".join(rng.choices(BASE62, k=5)) * 6,
+])
+def test_repeated_material_counts_once(make: Any) -> None:
+    rng = _random(3)
+    report = analysis.analyze([make(rng) for _ in range(1500)])
+    assert report["verdict"]["estimated_bits"] <= 32 and report["verdict"]["rating"] in ("poor", "weak")
+    assert any("depend on each other" in note for note in report["verdict"]["notes"])
+
+
+def test_independent_bits_keep_their_estimate() -> None:
+    rng = _random(4)
+    for count in (100, 140, 2000):
+        report = analysis.analyze([rng.randbytes(16).hex() for _ in range(count)])
+        assert report["verdict"]["estimated_bits"] == report["bits"]["effective_bits"] >= 115
+
+
+def test_fixed_bits_do_not_fail_fips() -> None:
+    rng = _random(5)
+    report = analysis.analyze([str(uuid.UUID(bytes=rng.randbytes(16), version=4)) for _ in range(2000)])
+    assert report["fips"]["blocks"] == 12 and all(passed >= 11 for passed in report["fips"]["passed"].values())

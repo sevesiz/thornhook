@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -146,12 +147,15 @@ def _cookie(set_cookie: str) -> tuple[str, str, bool] | None:
     for attribute in attributes.split(";"):
         key, _, setting = attribute.strip().partition("=")
         key = key.lower()
-        if key == "max-age" and setting.strip().lstrip("-").isdigit() and int(setting) <= 0:
+        if key == "max-age" and re.fullmatch(r"-[0-9]+|0+", setting.strip()):
             expired = True
         elif key == "expires":
             try:
-                expired = expired or parsedate_to_datetime(setting.strip()).timestamp() < time.time()
-            except (TypeError, ValueError):
+                until = parsedate_to_datetime(setting.strip())
+                if until.tzinfo is None:  # "-0000"; as local time, Windows cannot convert old dates
+                    until = until.replace(tzinfo=timezone.utc)
+                expired = expired or until.timestamp() < time.time()
+            except (TypeError, ValueError, OverflowError):
                 pass
     return name, value, expired
 

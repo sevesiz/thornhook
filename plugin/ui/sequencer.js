@@ -123,9 +123,10 @@ function showLive(state) {
 
 function verdictBlock(report) {
   const v = report.verdict;
-  const rating = element('strong', { className: v.rating === 'poor' || v.rating === 'weak' ? 'ui-error' : 'ui-accent', textContent: v.rating.toUpperCase() });
+  const tooFew = v.rating === 'insufficient';
+  const rating = element('strong', { className: v.rating === 'poor' || v.rating === 'weak' ? 'ui-error' : 'ui-accent', textContent: tooFew ? 'NOT ENOUGH TOKENS for a rating' : v.rating.toUpperCase() });
   const lines = [
-    element('p', {}, rating, ` about ${v.estimated_bits} bits of effective entropy`),
+    element('p', {}, rating, tooFew ? null : ` about ${v.estimated_bits} bits of effective entropy`),
     element('p', { className: 'muted', textContent: `${report.sample} tokens, ${report.unique} unique, encoding ${report.encoding}, length ${report.lengths.min}${report.lengths.max !== report.lengths.min ? `-${report.lengths.max}` : ''}` }),
   ];
   for (const finding of report.patterns.findings) lines.push(element('p', { className: 'ui-error', textContent: finding }));
@@ -169,7 +170,7 @@ function fipsBlock(fips) {
     element('td', { textContent: test.replace('_', ' ') }),
     element('td', { className: passed === fips.blocks ? '' : 'ui-error', textContent: `${passed} / ${fips.blocks}` })));
   return element('div', {},
-    element('h4', { textContent: 'FIPS 140-2 (20,000 bit blocks of the concatenated tokens)' }),
+    element('h4', { textContent: 'FIPS 140-2 (20,000 bit blocks of the concatenated tokens, without fixed bits)' }),
     element('table', { className: 'grid' }, element('tbody', {}, ...cells)));
 }
 
