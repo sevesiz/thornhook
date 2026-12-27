@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from lanius_sdk import PluginApiError
 
 from .common_replay import GATEWAY
-from .common_text import COMPARE_LIMIT, similarity
+from .common_text import COMPARE_LIMIT, similarity, text_of
 
 CREDENTIAL_HEADERS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -100,7 +100,7 @@ def verdict(
     if status is None:
         return "error", 0.0
     score = similarity(original_body, body)
-    text = body[:COMPARE_LIMIT].decode("utf-8", "replace")
+    text = text_of(body[:COMPARE_LIMIT])
     if detector:
         try:
             if re.search(detector, text):

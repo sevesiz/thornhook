@@ -137,3 +137,12 @@ def served(tmp_path_factory):
     with TestClient(create_app(settings), base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
         assert client.post(f"/api/plugins/{PLUGIN_ID}/enable").status_code == 200
         yield client
+
+@pytest.mark.parametrize("stray", ["backend/notes.md", "ui/.app.js.swp", "backend/key.pem", ".env", "backend/.cache/a.py"])
+def test_a_file_that_does_not_belong_is_not_shipped(tmp_path, stray: str) -> None:
+    (tmp_path / "plugin.json").write_text("{}")
+    path = tmp_path / stray
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x")
+    with pytest.raises(SystemExit, match="does not look like"):
+        build.package_files(tmp_path)

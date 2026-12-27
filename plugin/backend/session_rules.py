@@ -32,6 +32,7 @@ from urllib.parse import quote_plus, unquote_plus
 from lanius_sdk import PluginApiError
 
 from .common_replay import set_cookie
+from .common_text import text_of
 from .regex_guard import problem
 
 TOOLS = ("proxy", "replay", "fuzzer")
@@ -152,12 +153,13 @@ def learn(rule: Mapping[str, Any], state: dict[str, Any], headers: Sequence[Sequ
                 jar[cookie] = cookie_value
                 changed.append(f"cookie {cookie}")
     if rule["extract"]:
-        text_body = body[:2 * 1024 * 1024].decode("utf-8", "replace")
+        text_body = text_of(body[:2 * 1024 * 1024], headers)
         text_headers = "\n".join(f"{k}: {v}" for k, v in headers)
         for item in rule["extract"]:
             match = re.search(item["pattern"], text_headers if item["from"] == "headers" else text_body)
-            if match:
-                value = match.group(1) if match.groups() else match.group(0)
+            # With alternatives, "a=(.+)|b=(.+)", the group that took part.
+            value = None if match is None else next((g for g in match.groups() if g is not None), None) if match.groups() else match.group(0)
+            if value is not None:
                 if values.get(item["name"]) != value:
                     values[item["name"]] = value
                     changed.append(f"value {item['name']}")
@@ -173,7 +175,7 @@ def expired(rule: Mapping[str, Any], status: int, headers: Sequence[Sequence[str
         if re.search(r"(?i)log[_-]?in|sign[_-]?in|/auth\b|/sso\b", location):
             return True
     if check["pattern"]:
-        return re.search(check["pattern"], body[:2 * 1024 * 1024].decode("utf-8", "replace")) is not None
+        return re.search(check["pattern"], text_of(body[:2 * 1024 * 1024], headers)) is not None
     return False
 
 

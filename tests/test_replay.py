@@ -100,6 +100,27 @@ def test_compressed_bodies_in_parts_and_broken_ones() -> None:
     assert replay.decompressed(b"", header) == b""
 
 
+# --- bodies as text --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body, content_type, expected", [
+    ("로그인".encode("euc-kr"), "text/html; charset=EUC-KR", "로그인"),
+    ("로그인".encode("euc-kr"), "", "로그인"),
+    ("로그인".encode("euc-kr"), "text/html; charset=utf-8", "로그인"),
+    ('<meta charset="shift_jis">ログイン'.encode("shift_jis"), "text/html", '<meta charset="shift_jis">ログイン'),
+    ("로그인".encode()[:-1], "text/html", "로그\ufffd"),
+    ("é".encode("latin-1"), "text/html; charset=iso-8859-1", "é"),
+    ("a로".encode("utf-16"), "text/html", "a로"),
+    ("\ufeff{}".encode(), "application/json", "{}"),
+    (b"a\xffb", "text/html; charset=base64", "a\ufffdb"),
+    (b"abc", "text/html; charset=no-such-thing", "abc"),
+])
+def test_text_of(body: bytes, content_type: str, expected: str) -> None:
+    spec = importlib.util.spec_from_file_location("th_text", ROOT / "plugin" / "backend" / "common_text.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.text_of(body, [["Content-Type", content_type]]) == expected
+
+
 # --- a request that is given up -------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -140,7 +161,7 @@ async def test_a_request_given_up_closes_its_connection(how: str, monkeypatch) -
                 await sending
         await asyncio.wait_for(closed.wait(), 2)
         await asyncio.sleep(0.05)
-        assert len(ended) == (how != "answered")  # and the history does not show it as under way
+        assert ended == {"timeout": ["no answer within 0 s, given up"], "cancelled": ["stopped before an answer came"], "answered": []}[how]  # and the history does not show it as under way
     listening.close()
 
 

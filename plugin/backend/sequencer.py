@@ -23,7 +23,7 @@ from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext
 from .checks import BEGIN_WITHIN
 from .common_pace import Pacer, shared_pacer
 from .sequencer_analysis import SampleError, analyze as analyze_sample
-from .sequencer_extract import candidates, extract, needs_body, validate
+from .sequencer_extract import candidates, extract, needs_body, validate, whole
 from .spec import ModuleSpec
 
 MAX_COLLECT_FLOWS = 20000
@@ -104,7 +104,7 @@ class Sequencer:
         flow = self._flow(_flow_id(event))
         return {
             "request": {k: flow.get(k) for k in ("method", "scheme", "host", "port", "path")},
-            "candidates": candidates(flow),
+            "candidates": candidates(whole(flow)),
         }
 
     def collect(self, event: Mapping[str, Any]) -> dict[str, Any]:
@@ -133,6 +133,11 @@ class Sequencer:
                 if _request_key(item) != key:
                     continue
                 value = extract(item, location)
+                if not value and body_limit and time.monotonic() - started < COLLECT_BUDGET_SECONDS:
+                    try:  # a page has the first 64 KB of a body
+                        value = extract(whole(self._flow(str(item.get("flow_id") or item.get("id")))), location)
+                    except PluginApiError:
+                        pass  # too large, or gone
                 if value:
                     tokens.append(value)
             cursor = page.get("next_cursor")

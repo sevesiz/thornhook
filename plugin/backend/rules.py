@@ -26,6 +26,7 @@ from lanius_sdk import ActiveScanContext, PluginApiError, PluginContext, ScanIss
 from .checks import settle
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, shared_pacer
 from .common_replay import decompressed, ended_login, replay_send, stored_request, unanswered, with_cache_buster
+from .common_text import text_of
 from .rules_logic import (
     METHODS,
     RuleError,
@@ -180,7 +181,7 @@ class Rules:
         flow_id = str(scan.request.get("flow_id") or "")
         flow = self._flow(flow_id)
         item = stored_request(flow, flow_id)
-        original = (item["status"], flow.get("response_headers") or [], item["response"].decode("utf-8", "replace"))
+        original = (item["status"], flow.get("response_headers") or [], text_of(item["response"], flow.get("response_headers") or []))
         parts = urlsplit(item["url"])
         missing: dict[tuple[Any, ...], Any] = {}
         answers: list[Any] = []
@@ -190,7 +191,7 @@ class Rules:
             status, answered, body, _ = await self.pacer.send(lambda: self.send(
                 method, with_cache_buster(url, secrets.token_hex(4)), headers, b"", item["http_version"]))
             answers.append(status)
-            return status, answered, body.decode("utf-8", "replace"), url
+            return status, answered, text_of(body, answered), url
 
         for rule in rules:
             for send in rule["send"]:
@@ -279,7 +280,7 @@ class Rules:
         key = (rule["id"], str(flow_id))
         if rule["type"] == "passive":
             headers = flow.get("response_headers") or []
-            body = decompressed(base64.b64decode(flow.get("response_body_base64") or ""), headers).decode("utf-8", "replace")
+            body = text_of(decompressed(base64.b64decode(flow.get("response_body_base64") or ""), headers), headers)
             shown = matches(rule, flow.get("status_code"), headers, body, location(str(flow.get("host") or ""), str(flow.get("path") or "/")))
             entry.update(done=1, matched=[shown] if shown is not None else [])
             self.tries[key] = entry

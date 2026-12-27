@@ -311,7 +311,7 @@ class Authz:
         missing, wrong = [], {}
         for flow_id in dict.fromkeys([*accounts.values(), *flow_ids]):
             try:
-                stored[flow_id] = self.context.flows.get(flow_id, in_scope_only=False)
+                stored[flow_id] = await asyncio.to_thread(self.context.flows.get, flow_id, in_scope_only=False)
             except PluginApiError as exc:
                 if "not found" in str(exc):
                     missing.append(flow_id)
@@ -327,7 +327,7 @@ class Authz:
             logins[name] = login_of(stored[flow_id])
             if not logins[name]:
                 raise AuthzError(f"the request given for {name} carries no login")
-        items = [stored_request(stored[flow_id], flow_id) for flow_id in dict.fromkeys(flow_ids) if flow_id in stored]
+        items = [await asyncio.to_thread(stored_request, stored[flow_id], flow_id) for flow_id in dict.fromkeys(flow_ids) if flow_id in stored]
         if not items:
             raise AuthzError("; ".join(list(wrong.values())[:5]))
         sites = {urlsplit(item["url"]).netloc for item in items} | {urlsplit(stored_request(stored[f], f)["url"]).netloc for f in accounts.values()}

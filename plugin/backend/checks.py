@@ -71,6 +71,9 @@ class LoginEnded(ChecksError):
     pass
 
 
+TURNED_AWAY = 5  # requests in a row
+
+
 def usable(before: int | None, answers: list[Any], worst: int = GATEWAY) -> None:
     """Refuse to call something clean when no probe reached the application or got past the login."""
     if answers and all(a in REFUSED for a in answers) and before not in REFUSED:
@@ -80,6 +83,15 @@ def usable(before: int | None, answers: list[Any], worst: int = GATEWAY) -> None
     reason = unanswered(answers, before, worst)
     if reason:
         raise ChecksError(reason)
+    if before and before < 300:
+        turned_away = 0
+        for answer in reversed(answers):
+            if answer not in REFUSED and not 300 <= answer < 400:
+                break
+            turned_away += 1
+        if turned_away >= TURNED_AWAY:
+            raise ChecksError(f"not fully tested: the last {turned_away} of {len(answers)} requests were refused or redirected ({answers[-1]}). "
+                              "The login may have ended on the way, or a filter stopped them")
 
 
 BEGIN_WITHIN = 10.0  # seconds; the engine starts a scan job at once

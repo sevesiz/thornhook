@@ -24,6 +24,7 @@ import math
 import re
 import time
 from collections import Counter
+from operator import itemgetter
 from typing import Any, Sequence
 
 from lanius_sdk import PluginApiError
@@ -105,21 +106,26 @@ def chi_square_p(observed: Sequence[int], expected: float) -> float:
 
 
 def monobit_p(bits: Sequence[int]) -> float:
-    n = len(bits)
+    return _monobit_p(len(bits), sum(1 for bit in bits if bit))
+
+
+def _monobit_p(n: int, ones: int) -> float:
     if n == 0:
         return 1.0
-    s = sum(1 if bit else -1 for bit in bits)
+    s = 2 * ones - n
     return math.erfc(abs(s) / math.sqrt(2 * n))
 
 
 def runs_p(bits: Sequence[int]) -> float:
-    n = len(bits)
+    return _runs_p(len(bits), sum(bits), 1 + sum(1 for i in range(1, len(bits)) if bits[i] != bits[i - 1]))
+
+
+def _runs_p(n: int, ones: int, runs: int) -> float:
     if n < 2:
         return 1.0
-    pi = sum(bits) / n
+    pi = ones / n
     if abs(pi - 0.5) >= 2 / math.sqrt(n):
         return 0.0  # the monobit precondition fails; runs are meaningless
-    runs = 1 + sum(1 for i in range(1, n) if bits[i] != bits[i - 1])
     spread = 2 * math.sqrt(2 * n) * pi * (1 - pi)
     return math.erfc(abs(runs - 2 * n * pi * (1 - pi)) / spread)
 
@@ -162,19 +168,19 @@ def _b64decode(token: str, encoding: str) -> bytes:
     return base64.b64decode(padded, validate=True)
 
 
-def to_bits(tokens: Sequence[str], encoding: str) -> tuple[list[list[int]], str | None]:
-    """Each token as a list of bits, all the same width, or a reason why not."""
+def to_bits(tokens: Sequence[str], encoding: str) -> tuple[list[str], str | None]:
+    """Each token as a text of 0 and 1, all the same width, or a reason why not."""
     if encoding in {"hex", "uuid"}:
         raw = [t.replace("-", "") for t in tokens]
         width = len(raw[0]) * 4
-        return [[(int(t, 16) >> (width - 1 - i)) & 1 for i in range(width)] for t in raw], None
+        return [f"{int(t, 16):0{width}b}" for t in raw], None
     if encoding == "decimal":
         values = [int(t) for t in tokens]
         width = max(v.bit_length() for v in values) or 1
-        return [[(v >> (width - 1 - i)) & 1 for i in range(width)] for v in values], None
+        return [f"{v:0{width}b}" for v in values], None
     if encoding in {"base64", "base64url"}:
         decoded = [_b64decode(t, encoding) for t in tokens]
-        return [[(byte >> (7 - i)) & 1 for byte in d for i in range(8)] for d in decoded], None
+        return [f"{int.from_bytes(d, 'big'):0{8 * len(d)}b}" for d in decoded], None
     alphabet = sorted({ch for t in tokens for ch in t})
     if len({len(t) for t in tokens}) != 1:
         return [], "tokens differ in length and use no known encoding"
@@ -182,19 +188,16 @@ def to_bits(tokens: Sequence[str], encoding: str) -> tuple[list[list[int]], str 
     if size < 2 or size & (size - 1):
         return [], f"the {size} symbols seen are not a power-of-two alphabet, so bits would be biased"
     width = size.bit_length() - 1
-    index = {ch: i for i, ch in enumerate(alphabet)}
-    return [
-        [(index[ch] >> (width - 1 - i)) & 1 for ch in t for i in range(width)]
-        for t in tokens
-    ], None
+    code = {ch: f"{i:0{width}b}" for i, ch in enumerate(alphabet)}
+    return ["".join(code[ch] for ch in t) for t in tokens], None
 
 
 # --- dependence between positions ------------------------------------------------
 
-def independent_bits(bit_tokens: Sequence[Sequence[int]]) -> int | None:
+def independent_bits(bit_tokens: Sequence[str]) -> int | None:
     """How many bit positions the others can be computed from by XOR, or None
     when the sample is too small to tell."""
-    rows = [int("".join(map(str, bits)), 2) for bits in bit_tokens[:len(bit_tokens[0]) + SPARE + 1]]
+    rows = [int(bits, 2) for bits in bit_tokens[:len(bit_tokens[0]) + SPARE + 1]]
     basis: dict[int, int] = {}  # highest bit -> row
     for row in rows[1:]:
         row ^= rows[0]
@@ -257,19 +260,22 @@ def character_level(tokens: Sequence[str], encoding: str, significance: float) -
     }
 
 
-def bit_level(bit_tokens: Sequence[Sequence[int]], significance: float) -> dict[str, Any]:
+def bit_level(bit_tokens: Sequence[str], significance: float) -> dict[str, Any]:
+    """A bit position of all tokens is one large number: counting in it is a single step each."""
     n = len(bit_tokens)
     width = len(bit_tokens[0])
+    joined = "".join(bit_tokens)
     positions = []
     effective = 0
     for index in range(width):
-        column = [bits[index] for bits in bit_tokens]
-        ones = sum(column)
+        column = int(joined[index::width], 2)
+        ones = column.bit_count()
         if ones in (0, n):
             verdict, mono, runs = "fixed", 0.0, 0.0
         else:
-            mono = monobit_p(column)
-            runs = runs_p(column)
+            mono = _monobit_p(n, ones)
+            changes = ((column ^ (column >> 1)) & ((1 << (n - 1)) - 1)).bit_count()
+            runs = _runs_p(n, ones, 1 + changes)
             verdict = "pass" if mono >= significance and runs >= significance else "fail"
         effective += verdict == "pass"
         positions.append({
@@ -288,29 +294,22 @@ def bit_level(bit_tokens: Sequence[Sequence[int]], significance: float) -> dict[
     }
 
 
-def fips_140_2(stream: Sequence[int]) -> dict[str, Any]:
+def fips_140_2(stream: str) -> dict[str, Any]:
     blocks = len(stream) // FIPS_BLOCK_BITS
     run_limits = {1: (2315, 2685), 2: (1114, 1386), 3: (527, 723), 4: (240, 384), 5: (103, 209), 6: (103, 209)}
     passed = {"monobit": 0, "poker": 0, "runs": 0, "long_run": 0}
     for b in range(blocks):
         block = stream[b * FIPS_BLOCK_BITS:(b + 1) * FIPS_BLOCK_BITS]
-        ones = sum(block)
+        ones = block.count("1")
         passed["monobit"] += 9725 < ones < 10275
-        nibbles = Counter(
-            (block[i] << 3) | (block[i + 1] << 2) | (block[i + 2] << 1) | block[i + 3]
-            for i in range(0, FIPS_BLOCK_BITS, 4)
-        )
+        nibbles = Counter(re.findall("....", block))
         poker = 16 / 5000 * sum(c * c for c in nibbles.values()) - 5000
         passed["poker"] += 2.16 < poker < 46.17
         runs: dict[tuple[int, int], int] = Counter()
-        longest = length = 1
-        for i in range(1, FIPS_BLOCK_BITS + 1):
-            if i < FIPS_BLOCK_BITS and block[i] == block[i - 1]:
-                length += 1
-                continue
-            runs[(block[i - 1], min(length, 6))] += 1
-            longest = max(longest, length)
-            length = 1
+        longest = 1
+        for run in re.findall("0+|1+", block):
+            runs[(int(run[0]), min(len(run), 6))] += 1
+            longest = max(longest, len(run))
         passed["runs"] += all(
             low <= runs[(bit, size)] <= high
             for size, (low, high) in run_limits.items() for bit in (0, 1)
@@ -409,7 +408,8 @@ def analyze(tokens: Sequence[str], significance: float = 0.01) -> dict[str, Any]
     bits, reason = to_bits(cleaned, encoding)
     bit = bit_level(bits, significance) if bits else None
     changing = [p["index"] for p in bit["positions"] if p["verdict"] != "fixed"] if bit else []
-    stream = [token[i] for token in bits for i in changing]
+    kept = itemgetter(*changing) if len(changing) > 1 else None
+    stream = "".join("".join(kept(token)) for token in bits) if kept else "".join(token[i] for token in bits for i in changing)
     if bit:
         looks_random, independent, at_most = bit["effective_bits"], independent_bits(bits), bit["bits_per_token"]
     else:

@@ -7,7 +7,7 @@ import re
 from typing import Iterable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
-from .common_text import COMPARE_LIMIT, similarity
+from .common_text import COMPARE_LIMIT, similarity, text_of
 
 CANARY_DOMAIN = "thornhook.example"  # .example never resolves (RFC 2606)
 SAME_PAGE = 0.9
@@ -115,7 +115,7 @@ def with_path(url: str, path: str) -> str:
 
 def login_form(body: bytes) -> bool:
     """A page that asks to log in, and is not one seen by somebody who has."""
-    text = body[:COMPARE_LIMIT].decode("utf-8", "replace")
+    text = text_of(body[:COMPARE_LIMIT])
     return (len(re.findall(r"""(?i)<input\b[^>]{0,500}\btype\s{0,3}=\s{0,3}["']?password""", text)) == 1
             and re.search(r"(?i)log[\s_-]?in|log[\s_-]?on|sign[\s_-]?in|\ub85c\uadf8\uc778", text) is not None
             and re.search(r"(?i)log[\s_-]?out|sign[\s_-]?out|\ub85c\uadf8\uc544\uc6c3", text) is None)

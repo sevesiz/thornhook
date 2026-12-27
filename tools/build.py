@@ -26,6 +26,7 @@ DIST = ROOT / "dist"
 FIXED_TIME = (2020, 1, 1, 0, 0, 0)
 SKIPPED_DIRS = {"__pycache__"}
 SKIPPED_SUFFIXES = {".pyc", ".pyo"}
+SHIPPED_SUFFIXES = {".py", ".js", ".css", ".html", ".json", ".yaml", ".txt"}
 
 
 def package_files(root: Path = PLUGIN) -> list[str]:
@@ -40,6 +41,8 @@ def package_files(root: Path = PLUGIN) -> list[str]:
         if path.suffix in SKIPPED_SUFFIXES:
             continue
         name = relative.as_posix()
+        if path.suffix not in SHIPPED_SUFFIXES or any(part.startswith(".") for part in relative.parts):
+            raise SystemExit(f"{name} does not look like a part of the plugin: remove it, or add its type to SHIPPED_SUFFIXES")
         if name != "plugin.json":
             files.append(name)
     return sorted(files)

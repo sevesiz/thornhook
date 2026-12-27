@@ -102,7 +102,9 @@ async def compare_access(
                 refused.add(name)
             else:
                 accepted.add(name)
-                (same if similarity(item["response"], body) >= SAME else other)[name] = new_id
+                # In a thread: many large answers would hold up everything else in the engine.
+                alike = await asyncio.to_thread(similarity, item["response"], body)
+                (same if alike >= SAME else other)[name] = new_id
         if silent and flow_id not in out["not_tested"]:
             out["not_tested"][flow_id] = "; ".join(silent)
         row = {"request": f"{item['method']} {item['url']}", "flow_id": flow_id}

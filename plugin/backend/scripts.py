@@ -34,6 +34,7 @@ from .scripts_analysis import (
     source_map_reference,
 )
 from .common_replay import unpack
+from .common_text import text_of
 from .scripts_libraries import SEVERITIES, advisories, fixed_in, script_addresses
 from .spec import ModuleSpec
 
@@ -116,7 +117,7 @@ def _decode_body(flow: Mapping[str, Any]) -> str:
             raw = unpack(raw, encoding)
         except ValueError as exc:
             raise ScriptsError(f"cannot decode a {encoding} body: {exc}") from exc
-    return raw.decode("utf-8", errors="replace")
+    return text_of(raw, flow.get("response_headers") or [])
 
 
 def _versions(joined: str | None) -> list[str]:

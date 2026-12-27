@@ -15,12 +15,16 @@ name/value pairs and the decoded response body as text.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from html.parser import HTMLParser
 from typing import Any, Iterable, Mapping
 
 from lanius_sdk import PluginApiError
+
+from .common_replay import decompressed
+from .common_text import text_of
 
 KINDS = ("cookie", "header", "json", "form", "regex")
 MIN_TOKEN_LENGTH = 8
@@ -140,6 +144,13 @@ def candidates(snapshot: Mapping[str, Any]) -> list[dict[str, str]]:
     return found[:MAX_CANDIDATES]
 
 
+def whole(flow: Mapping[str, Any]) -> dict[str, Any]:
+    """A stored exchange (context.flows.get) with its body in full: its own
+    response_body is a preview, short and still compressed."""
+    headers = flow.get("response_headers") or []
+    return {**flow, "response_body": text_of(decompressed(base64.b64decode(flow.get("response_body_base64") or ""), headers), headers)}
+
+
 def validate(location: Mapping[str, Any]) -> dict[str, str]:
     kind = location.get("kind")
     name = location.get("name")
@@ -169,7 +180,8 @@ def extract(snapshot: Mapping[str, Any], location: Mapping[str, str]) -> str | N
     match = re.search(name, text)
     if match is None:
         return None
-    return match.group(1) if match.groups() else match.group(0)
+    # With alternatives, "a=(.+)|b=(.+)", the group that took part.
+    return next((group for group in match.groups() if group is not None), None) if match.groups() else match.group(0)
 
 
 def needs_body(location: Mapping[str, str]) -> bool:

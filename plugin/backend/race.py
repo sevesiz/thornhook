@@ -19,6 +19,7 @@ a server has asked for a pause, and each one has to be confirmed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from typing import Any, Mapping
@@ -28,6 +29,7 @@ from lanius_sdk import PluginApiError, PluginContext, SettingDefinition
 
 from .common_pace import Pacer, agent_limits, shared_pacer
 from .common_replay import decompressed, replay_send, stored_request
+from .common_text import text_of
 from .race_engine import RaceError
 from .race_policies import MAX_REQUESTS, Policies, RaceInputError, send_together, summarize
 from .spec import ModuleSpec
@@ -119,7 +121,12 @@ class Race:
             if body is not None:
                 self.entries[0]["body"] = body if isinstance(body, str) else json.dumps(body)  # a code that has not been used up yet
             agent_limits(self.entries[0]["url"], copies)
-            await self.start({"together": together, "confirmed": copies})
+            try:
+                await self.start({"together": together, "confirmed": copies})
+            except PluginApiError:  # nothing was sent
+                with contextlib.suppress(PluginApiError):  # the person stopped the agent just now
+                    agent_limits(self.entries[0]["url"], -copies)
+                raise
         finally:
             self.entries = kept  # the person's own group stays as it was
         run = self.runs[0]
@@ -195,7 +202,7 @@ class Race:
         text = decompressed(body, headers)
         return {"request": f"{item['method']} {urlsplit(item['url']).path or '/'}", "flow_id": flow_id, "status": status,
                 "length": len(text), "ms": None if ms is None else round(ms), "error": error,
-                "text": " ".join(text[:2000].decode("utf-8", "replace").split())[:160]}
+                "text": " ".join(text_of(text[:2000], headers).split())[:160]}
 
 
 def start(context: PluginContext) -> list[Any]:

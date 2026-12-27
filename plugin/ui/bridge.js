@@ -6,6 +6,8 @@
 
 const PLUGIN = 'sevesiz.thornhook';
 
+const LIMIT = 5 * 60 * 1000; // an engine that hangs would leave the page waiting for ever
+
 let nextId = 1;
 const pending = new Map();
 const themeListeners = [];
@@ -22,6 +24,7 @@ window.addEventListener('message', (event) => {
   const handler = pending.get(message.id);
   if (!handler) return;
   pending.delete(message.id);
+  clearTimeout(handler.timer);
   if (message.error) handler.reject(new Error(String(message.error)));
   else handler.resolve(message.result);
 });
@@ -29,7 +32,11 @@ window.addEventListener('message', (event) => {
 function request(method, params = {}) {
   const id = `thornhook-${nextId++}`;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('Lanius did not answer within 5 minutes. It may still be working on this: look again before you repeat it.'));
+    }, LIMIT);
+    pending.set(id, { resolve, reject, timer });
     parent.postMessage({ type: 'lanius.request', plugin: PLUGIN, id, method, params }, '*');
   });
 }

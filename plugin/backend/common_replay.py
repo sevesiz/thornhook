@@ -61,12 +61,26 @@ async def replay_send(
     flow.is_replay = "request"
     flow.metadata["lanius.source"] = source
     flow.metadata.update(marks)
-    handler = ReplayHandler(flow, ctx.options)
+
+    class Handler(ReplayHandler):
+        given_up = ""  # why, once it was
+
+        async def handle_hook(self, hook: Any) -> None:
+            # The history would blame the server for a connection that was closed here.
+            if self.given_up and flow.error is not None:
+                flow.error.msg = self.given_up
+            await super().handle_hook(hook)
+
+    handler, timed_out = Handler(flow, ctx.options), False
     try:
         await asyncio.wait_for(handler.replay(), timeout=TIMEOUT)
+    except TimeoutError:
+        timed_out = True
+        raise
     finally:
         # The handler closes its connections after an answer or an error only.
         # Given up earlier, they would stay open for as long as the server likes.
+        handler.given_up = f"no answer within {TIMEOUT:.0f} s, given up" if timed_out else "stopped before an answer came"
         left = [io.handler for io in handler.transports.values() if io.handler and not io.handler.done()]
         for connection_task in left:
             connection_task.cancel("given up")

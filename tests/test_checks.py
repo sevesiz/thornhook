@@ -540,3 +540,18 @@ async def test_a_check_whose_scan_never_began_can_be_started_again() -> None:
     assert run["over"] and "before it began" in run["error"]
     await checks.begin(event)
     assert len(started) == 2
+
+
+@pytest.mark.parametrize("before, answers, complaint", [
+    (200, [200] * 6 + [302] * 5, "not fully tested: the last 5 of 11"),
+    (200, [200, 302, 302, 200, 401, 302, 401, 401, 302], "not fully tested"),
+    (200, [200] * 6 + [302] * 4, None),
+    (302, [302] * 9, None),
+    (200, [302] * 5 + [200], None),
+])
+def test_a_login_that_ends_half_way_is_said(before: int, answers: list[int], complaint: str | None) -> None:
+    if complaint is None:
+        checks_module.usable(before, answers)
+    else:
+        with pytest.raises(checks_module.ChecksError, match=complaint):
+            checks_module.usable(before, answers)

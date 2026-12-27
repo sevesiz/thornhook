@@ -565,3 +565,42 @@ async def test_sending_in_turn_survives_a_timeout_and_stops_for_a_long_pause() -
     run = races.runs[0]
     assert [a["status"] for a in run["answers"]] == [None, 200, 429] and "no answer" in run["answers"][0]["error"]
     assert "paused" in run["error"] and run["done"]
+
+@pytest.mark.asyncio
+async def test_a_race_that_did_not_start_costs_the_agent_nothing(monkeypatch) -> None:
+    races, *_ = make(pacer=SimpleNamespace(paused_for=lambda: 60))
+    races.context.settings = SimpleNamespace(get=lambda _key: True)
+    charged = []
+    monkeypatch.setattr(race_module, "agent_limits", lambda _url, count: charged.append(count))
+    with pytest.raises(race_module.RaceInputError, match="paused"):
+        await races.by_agent("f", 5, True)
+    assert charged == [5, -5]
+
+
+@pytest.mark.asyncio
+async def test_headers_of_an_answer_are_read_as_utf8() -> None:
+    async def handle(reader: Any, writer: Any) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write("HTTP/1.1 200 OK\r\nX-Name: 로그인\r\nContent-Length: 0\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    races, *_ = make(server.sockets[0].getsockname()[1], count=2)
+    seen = []
+    races.context.flows = races.context.flows
+    original = race_module.send_together
+
+    async def watched(*args: Any, **kwargs: Any) -> Any:
+        out = await original(*args, **kwargs)
+        seen.append(out)
+        return out
+
+    race_module.send_together = watched
+    try:
+        await races.start({"confirmed": 2})
+        await asyncio.gather(*races.context.running)
+    finally:
+        race_module.send_together = original
+        server.close()
+    assert "로그인" in repr(seen)

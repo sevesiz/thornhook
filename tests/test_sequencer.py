@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
 import math
 import secrets
 import sys
+import types
 import time
 import uuid
 from types import SimpleNamespace
@@ -20,11 +22,12 @@ PLUGIN_ID = "sevesiz.thornhook"
 
 
 def _load(name: str):
-    spec = importlib.util.spec_from_file_location(f"th_{name}", ROOT / "plugin" / "backend" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    """A module of the backend without its package's own start."""
+    if "th_backend" not in sys.modules:
+        package = types.ModuleType("th_backend")
+        package.__path__ = [str(ROOT / "plugin" / "backend")]
+        sys.modules["th_backend"] = package
+    return importlib.import_module(f"th_backend.{name}")
 
 
 analysis = _load("sequencer_analysis")
@@ -398,3 +401,41 @@ async def test_a_stopped_capture_says_so_and_runs_once() -> None:
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
     assert capture.done and capture.error == "the scan was stopped"
+
+
+# --- large samples, whole bodies --------------------------------------------------------------------------
+
+def test_the_largest_samples_do_not_take_long() -> None:
+    import time
+
+    make = _random(3)
+    started = time.process_time()
+    result = analysis.analyze(["".join(make.choice("0123456789abcdef") for _ in range(1000)) for _ in range(2000)])
+    assert result["bits"]["bits_per_token"] == 4000 and result["fips"]["blocks"] == 400
+    assert time.process_time() - started < 15  # it was a minute
+
+
+def test_the_group_that_took_part_is_the_token() -> None:
+    location = {"kind": "regex", "name": "first=(\\w+)|second=(\\w+)"}
+    assert extract.extract({"response_body": "second=abc"}, location) == "abc"
+    assert extract.extract({"response_body": "first=xyz"}, location) == "xyz"
+
+
+@pytest.mark.asyncio
+async def test_tokens_are_found_in_compressed_and_long_bodies(host) -> None:
+    import gzip
+    import json
+
+    host.enable(PLUGIN_ID)
+    first = None
+    for index in range(3):
+        record = _record(index, f"cookie-{index}")
+        record.response_headers = [("Content-Type", "application/json"), ("Content-Encoding", "gzip")]
+        record.response_body = gzip.compress(json.dumps({"filler": [secrets.token_hex(40) for _ in range(3000)], "token": f"long-token-{index}"}).encode())
+        host.store.upsert(record)
+        first = first or record.id
+
+    found = (await _invoke(host, "sequencer-candidates", flow_id=first))["candidates"]
+    assert {"kind": "json", "name": "token", "sample": "long-token-0"} in found
+    out = await _invoke(host, "sequencer-collect", flow_id=first, token_location={"kind": "json", "name": "token"})
+    assert out["tokens"] == ["long-token-0", "long-token-1", "long-token-2"]

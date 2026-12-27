@@ -284,7 +284,7 @@ async def _race_h1(
                             break
                         elif isinstance(event, h11.Response) or (isinstance(event, h11.InformationalResponse) and event.status_code == 101):
                             answer.status = event.status_code
-                            answer.headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in event.headers.raw_items()]
+                            answer.headers = [(_text(k), _text(v)) for k, v in event.headers.raw_items()]
                         elif isinstance(event, h11.Data):
                             answer.add(bytes(event.data))
                         elif isinstance(event, (h11.EndOfMessage, h11.ConnectionClosed)):

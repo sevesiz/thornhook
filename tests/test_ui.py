@@ -160,3 +160,15 @@ def test_graphql_operations_are_searched_in_the_engine() -> None:
       return { first, last: state(), asked: asked.slice(-2) };
     """)
     assert out == {"first": ["900 of 900, the first 400 shown", 400], "last": ["1 of 900", 1], "asked": ["op8", "op899"]}
+
+
+def test_a_request_without_an_answer_is_given_up() -> None:
+    out = run("""
+      const page = boot({ silent: () => new Promise(() => {}) }); await sleep(20);
+      const wait = page.w.setTimeout; const asked = [];
+      page.w.setTimeout = (fn, ms) => { asked.push(ms); return wait(fn, ms / 10000); };
+      let error = null;
+      await page.w.Thornhook.invoke('silent').catch((e) => { error = e.message; });
+      return { asked, error };
+    """)
+    assert out["asked"] == [300000] and "did not answer within 5 minutes" in out["error"]
