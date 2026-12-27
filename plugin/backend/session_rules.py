@@ -30,7 +30,7 @@ import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote_plus, unquote_plus
 
 from lanius_sdk import PluginApiError
 
@@ -237,6 +237,47 @@ def merge_cookies(header: str, jar: Mapping[str, str]) -> str:
     return "; ".join(f"{name}={value}" for name, value in pairs)
 
 
+def put_field(text: str, name: str, value: str) -> str | None:
+    """A query or form with one field's value replaced and all else as written; None without that field."""
+    parts, found = text.split("&"), False
+    for index, part in enumerate(parts):
+        written = part.partition("=")[0]
+        if part and unquote_plus(written) == name:
+            parts[index] = f"{written}={quote_plus(value)}"
+            found = True
+    return "&".join(parts) if found else None
+
+
+_SPACE = re.compile(r"[ \t\r\n]*")
+
+
+def put_member(body: bytes, name: str, value: str) -> bytes | None:
+    """A JSON object with one top-level member's value replaced and all else as written; None without that member."""
+    encoding = json.detect_encoding(body)
+    try:
+        text = body.decode(encoding, "surrogatepass")
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or name not in data:
+        return None
+
+    def skip(at: int) -> int:
+        return _SPACE.match(text, at).end()  # type: ignore[union-attr]
+
+    read, new, out, copied = json.JSONDecoder().raw_decode, json.dumps(value), [], 0
+    at = skip(0)
+    while text[at] != "}":  # at the "{" or a ","; the text was parsed above, so its form is known
+        key, at = read(text, skip(at + 1))
+        start = skip(skip(at) + 1)
+        _, at = read(text, start)
+        if key == name:
+            out += [text[copied:start], new]
+            copied = at
+        at = skip(at)
+    return "".join([*out, text[copied:]]).encode(encoding, "surrogatepass")
+
+
 def apply(
     rule: Mapping[str, Any], state: Mapping[str, Any], url: str, headers: list[list[str]], body: bytes,
 ) -> tuple[str, list[list[str]], bytes, list[str]]:
@@ -261,25 +302,20 @@ def apply(
             headers = [h for h in headers if h[0].lower() != name.lower()] + [[name, value]]
             changed.append(f"header {name}")
         elif kind == "query":
-            parts = urlsplit(url)
-            query = parse_qsl(parts.query, keep_blank_values=True)
-            if any(k == name for k, _ in query):
-                url = urlunsplit(parts._replace(query=urlencode([(k, value if k == name else v) for k, v in query])))
+            before = url.partition("#")[0]
+            address, _, query = before.partition("?")
+            put = put_field(query, name, value)
+            if put is not None:
+                url = f"{address}?{put}" + url[len(before):]
                 changed.append(f"query {name}")
         elif kind == "form" and "application/x-www-form-urlencoded" in content_type:
-            fields = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
-            if any(k == name for k, _ in fields):
-                body = urlencode([(k, value if k == name else v) for k, v in fields]).encode()
+            put = put_field(body.decode("utf-8", "surrogateescape"), name, value)
+            if put is not None:
+                body = put.encode("utf-8", "surrogateescape")
                 changed.append(f"form {name}")
         elif kind == "json" and "json" in content_type:
-            try:
-                data = json.loads(body or b"null")
-                if not isinstance(data, dict) or name not in data:
-                    continue
-                data[name] = value
-                body = json.dumps(data, separators=(",", ":")).encode()
-            except (ValueError, RecursionError):
-                continue
-            else:
+            member = put_member(body, name, value)
+            if member is not None:
+                body = member
                 changed.append(f"json {name}")
     return url, headers, body, changed

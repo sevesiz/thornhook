@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 TIMEOUT = 30.0
+LOGIN_PROBE = 20.0  # s; what starts a scan must answer within 30
 MAX_BODY = 16 * 1024 * 1024  # of a body once decompressed: 16 MiB can unpack to 16 GiB
 
 
@@ -102,7 +103,10 @@ async def ended_login(item: Mapping[str, Any], send: Callable[[], Awaitable[Any]
     before = item["status"]
     if item["method"] not in ("GET", "HEAD") or before in REFUSED or not any(str(h[0]).lower() in CREDENTIALS for h in item["headers"]):
         return None
-    now = (await send())[0]
+    try:
+        now = (await asyncio.wait_for(send(), LOGIN_PROBE))[0]
+    except TimeoutError:
+        return "no answer in time to the request that tries whether its login still works; try again later"
     if now in REFUSED or (now in (301, 302, 303, 307, 308) and before and before < 300):
         return (f"the login in this captured request no longer works: {before} when captured, {now} now. "
                 "Send the request with a working login and test that one, or set up session handling")

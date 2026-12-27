@@ -13,6 +13,7 @@ are left alone: they carry other users' credentials on purpose.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from collections import deque
@@ -30,6 +31,7 @@ MARK = "thornhook.session"
 AUTHZ_MARK = "thornhook.authz"
 LOGIN_GAP = 10.0  # at most one automatic login per rule in this many seconds
 LONGEST_LOGIN_GAP = 600.0  # the gap doubles up to this while logins do not help
+LOGIN_WAIT = 25.0  # s; a login asked for by a person or an agent must answer within 30
 MAX_REFUSED_LOGINS = 3  # in a row; more could lock the account
 MAX_WORKED = 500
 MAX_RULES = 20
@@ -232,12 +234,14 @@ class Session:
             raise SessionError(f"sending is paused for another {self.pacer.paused_for():.0f} s: the server asked for less traffic")
         before = self._flat(rule["id"])
         try:
-            status, headers, body, flow_id = await self.pacer.send(lambda: self.send(
+            sending = self.pacer.send(lambda: self.send(
                 item["method"], item["url"], item["headers"], item["body"], item["http_version"]
             ))
+            status, headers, body, flow_id = await asyncio.wait_for(sending, None if event.get("wait") else LOGIN_WAIT)
         except Exception as exc:
-            self._event(rule["id"], f"login failed: {exc or type(exc).__name__}")
-            raise SessionError(f"login failed: {exc}") from exc
+            why = str(exc) or ("no answer in time" if isinstance(exc, TimeoutError) else type(exc).__name__)
+            self._event(rule["id"], f"login failed: {why}")
+            raise SessionError(f"login failed: {why}") from exc
         now = next((r for r in self.rules() if r["id"] == rule["id"]), None)
         if now is None or now["hosts"] != rule["hosts"]:
             raise SessionError("the rule was changed while its login was under way; log in again")

@@ -442,3 +442,52 @@ def test_deeply_nested_json_is_harmless(depth: int) -> None:
     assert schema.is_graphql("POST", "/x", "", ('{"extensions": ' + text + "}").encode()) is False
     rule = rules.validate_rule({"id": "a", "name": "A", "hosts": ["a.test"], "tools": ["replay"], "set": [{"kind": "json", "name": "csrf", "value": "v"}]})
     rules.apply(rule, {}, "https://a.test/", [["Content-Type", "application/json"]], ('{"csrf": 1, "x": ' + text + "}").encode())
+
+
+# --- only the value changes ------------------------------------------------------------------------------
+
+def _set(kind: str, value: str = "n&w ü", name: str = "csrf") -> dict[str, Any]:
+    return rules.validate_rule({"id": "a", "name": "A", "hosts": ["a.test"], "tools": ["replay"], "set": [{"kind": kind, "name": name, "value": value}]})
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("a=%2e%2E&b=x y'(~)*&csrf=old&c&d=&&e=%ff", "a=%2e%2E&b=x y'(~)*&csrf=n%26w+%C3%BC&c&d=&&e=%ff"),
+    ("%63srf=old&csrf=2&CSRF=3", "%63srf=n%26w+%C3%BC&csrf=n%26w+%C3%BC&CSRF=3"),
+    ("csrf", "csrf=n%26w+%C3%BC"),
+    ("a=csrf", "a=csrf"),
+])
+def test_the_rest_of_a_query_or_form_stays_as_written(before: str, after: str) -> None:
+    url, _, _, changed = rules.apply(_set("query"), {}, f"https://a.test//x/%2e/?{before}#f?csrf=1", [], b"")
+    assert url == f"https://a.test//x/%2e/?{after}#f?csrf=1" and bool(changed) == (before != after)
+    form = [["Content-Type", "application/x-www-form-urlencoded"]]
+    _, _, body, _ = rules.apply(_set("form"), {}, "https://a.test/", form, before.encode() + b"&raw=\xff\xfe")
+    assert body == after.encode() + b"&raw=\xff\xfe"
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ('{ "n": 1.0,\n  "big": 1e2, "csrf" : "o\\"ld" , "u": "\\u00fc/\\/", "in": {"csrf": "stays"} }\n',
+     '{ "n": 1.0,\n  "big": 1e2, "csrf" : "n&w \\u00fc" , "u": "\\u00fc/\\/", "in": {"csrf": "stays"} }\n'),
+    ('{"csrf":{"a":[1]},"\\u0063srf":null}', '{"csrf":"n&w \\u00fc","\\u0063srf":"n&w \\u00fc"}'),
+    ('{"other": "csrf"}', '{"other": "csrf"}'),
+    ('[{"csrf": 1}]', '[{"csrf": 1}]'),
+    ('{"csrf": 1', '{"csrf": 1'),
+    ('{}', '{}'),
+])
+def test_the_rest_of_a_json_body_stays_as_written(before: str, after: str) -> None:
+    for encoding in ("utf-8", "utf-8-sig", "utf-16-le"):
+        _, _, body, changed = rules.apply(_set("json"), {}, "https://a.test/", [["Content-Type", "application/json"]], before.encode(encoding))
+        assert body == after.encode(encoding) and bool(changed) == (before != after)
+
+
+@pytest.mark.asyncio
+async def test_a_login_without_an_answer_is_given_up_in_time(monkeypatch) -> None:
+    monkeypatch.setattr(session_module, "LOGIN_WAIT", 0.1)
+
+    async def send(*_args: Any):
+        await asyncio.sleep(20)
+
+    session = session_module.Session(Context({"login-flow": LOGIN}), FREE, send=send)
+    session.save({"rules": [RULE]})
+    with pytest.raises(session_module.SessionError, match="login failed: no answer in time"):
+        await asyncio.wait_for(session.login({"rule": "app"}), 2)
+    assert "no answer in time" in session.view({})["events"][0]["message"]

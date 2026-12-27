@@ -142,3 +142,16 @@ async def test_a_request_given_up_closes_its_connection(how: str, monkeypatch) -
         await asyncio.sleep(0.05)
         assert len(ended) == (how != "answered")  # and the history does not show it as under way
     listening.close()
+
+
+@pytest.mark.asyncio
+async def test_trying_a_login_without_an_answer_is_given_up_in_time(monkeypatch) -> None:
+    import asyncio
+
+    monkeypatch.setattr(replay, "LOGIN_PROBE", 0.1)
+
+    async def silent() -> Any:
+        await asyncio.sleep(20)
+
+    item = {"method": "GET", "status": 200, "headers": [["Cookie", "s=1"]]}
+    assert "no answer in time" in await asyncio.wait_for(replay.ended_login(item, silent), 2)
