@@ -169,6 +169,7 @@ async def test_the_path_leaves_exactly_as_written(monkeypatch) -> None:
 
     class Handler:
         def __init__(self, flow: Any, _options: Any) -> None:
+            self.transports: dict[Any, Any] = {}
             sent.append((flow.request.path, flow.request.host))
 
         async def replay(self) -> None:

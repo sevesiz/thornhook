@@ -26,6 +26,7 @@ async def _sent(monkeypatch, headers: list[list[str]], body: bytes = b"", method
     class Handler:
         def __init__(self, flow: Any, _options: Any) -> None:
             flows.append(flow)
+            self.transports: dict[Any, Any] = {}
 
         async def replay(self) -> None:
             pass
@@ -97,3 +98,47 @@ def test_compressed_bodies_in_parts_and_broken_ones() -> None:
     assert replay.decompressed(b"plain", [["Content-Encoding", "identity"]]) == b"plain"
     assert replay.decompressed(b"odd", [["Content-Encoding", "unknown"]]) == b"odd"
     assert replay.decompressed(b"", header) == b""
+
+
+# --- a request that is given up -------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["timeout", "cancelled", "answered"])
+async def test_a_request_given_up_closes_its_connection(how: str, monkeypatch) -> None:
+    import asyncio
+
+    from mitmproxy.addons.proxyserver import Proxyserver
+    from mitmproxy.test import taddons
+
+    arrived, closed, ended = asyncio.Event(), asyncio.Event(), []
+
+    async def server(reader: Any, writer: Any) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        arrived.set()
+        if how == "answered":
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        await reader.read()  # until the other side closes
+        closed.set()
+        writer.close()
+
+    class Watch:
+        def error(self, flow: Any) -> None:
+            ended.append(flow.error.msg)
+
+    listening = await asyncio.start_server(server, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{listening.sockets[0].getsockname()[1]}/"
+    monkeypatch.setattr(replay, "TIMEOUT", 0.3 if how == "timeout" else 20)
+    with taddons.context(Proxyserver(), Watch()):
+        sending = asyncio.create_task(replay.replay_send("GET", url, [], b"", "HTTP/1.1", source="replay"))
+        await asyncio.wait_for(arrived.wait(), 5)
+        if how == "cancelled":
+            sending.cancel()
+        if how == "answered":
+            assert (await sending)[0] == 200
+        else:
+            with pytest.raises(TimeoutError if how == "timeout" else asyncio.CancelledError):
+                await sending
+        await asyncio.wait_for(closed.wait(), 2)
+        await asyncio.sleep(0.05)
+        assert len(ended) == (how != "answered")  # and the history does not show it as under way
+    listening.close()
