@@ -214,7 +214,9 @@ class _Paths:
         if most != 1 and (endless or most > copies or self._loops(inner)):
             empty, first, last = self._sequence(inner)
             self._link(last, first)
-            return (1 if least == 0 else min(1, empty)), first, last
+            if empty:  # (b?)* can end with a round that reads nothing, or without it
+                return 2, first, {part: 2 for part in last}
+            return (1 if least == 0 else 0), first, last
         # x{2,4} is xx(x(x)?)?
         out: tuple[int, Ends, Ends] = (1, {}, {})
         for number in range(int(most), 0, -1):

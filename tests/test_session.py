@@ -349,3 +349,9 @@ def test_patterns_that_can_hang_are_refused_and_switched_off_when_stored() -> No
     session.response(_flow(body=b"a" * 40 + b"!"))  # would hang
     session.request(_flow())
     assert any("switched off" in e["message"] for e in session.view({})["events"])
+
+
+@pytest.mark.parametrize("pattern", [r"(?:(?:b?)*a)*c", r"(?:(?>[^a]?)*a)*?c"])
+def test_a_repeat_that_can_end_with_an_empty_round_is_refused(pattern: str) -> None:
+    with pytest.raises(rules.RuleError, match="hang"):
+        rules.validate_rule({**RULE, "extract": [{"name": "x", "pattern": pattern}]})

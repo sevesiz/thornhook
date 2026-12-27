@@ -47,7 +47,7 @@
       "backend/race.py": "715c91d66dfc60c70f3e3e4eae932a92da742f804545c801a32a157d9c9814db",
       "backend/race_engine.py": "ab165bc14e3213ff71d94904ed700db5f9af139efa26bdd3286b69b5f1dfaac2",
       "backend/race_policies.py": "c5f4b70df38d3a7ea261b56e857f136a83ff0e1777dc20de706d480d51bfd5d9",
-      "backend/regex_guard.py": "3f1064ec65873b74ca94cb993917ff9698101fd364696cd80e2b2c0512a31629",
+      "backend/regex_guard.py": "10ab649566fc808a2c7df85fc8597cbaa5c327cb570d28deec027cb4ce9ce9f2",
       "backend/registry.py": "17c6a36ab039abbd8e8c2317cdfa76c390767fe8be3364d42a279dca421afd8b",
       "backend/rules.py": "3246e7cfbf2b397677ae87ee1fe63ad0e504fde275f1e26b32c5b44f3b307622",
       "backend/rules_logic.py": "921b8d716470175923349a1d1462b4654e329e3b5cab0d889cfdbc15212c2c39",
