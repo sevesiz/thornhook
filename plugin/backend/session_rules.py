@@ -33,6 +33,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from lanius_sdk import PluginApiError
 
+from .regex_guard import problem
+
 TOOLS = ("proxy", "replay", "fuzzer")
 SETTER_KINDS = ("header", "query", "form", "json")
 MAX_EXTRACTORS = 20
@@ -53,6 +55,9 @@ def _regex(pattern: str, what: str) -> str:
         re.compile(pattern)
     except re.error as exc:
         raise RuleError(f"{what}: invalid regular expression: {exc}") from exc
+    reason = problem(pattern)
+    if reason:
+        raise RuleError(f"{what}: {reason}")
     return pattern
 
 

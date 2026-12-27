@@ -300,3 +300,52 @@ def test_a_rule_may_name_a_port(entry: str, kept: str, covered: list, not_covere
 def test_what_is_not_a_host_is_refused(entry: str) -> None:
     with pytest.raises(rules.RuleError, match="not a host"):
         rules.validate_rule({"id": "a", "hosts": [entry], "tools": ["replay"]})
+
+
+def test_new_hosts_do_not_get_the_old_hosts_session() -> None:
+    session = session_module.Session(Context({}), FREE)
+    session.save({"rules": [RULE]})
+    session.state["app"] = {"jar": {"sid": "secret"}, "values": {"csrf": "c", "token": "t"}}
+    session.save({"rules": [{**RULE, "name": "Renamed"}]})
+    assert session.state["app"]["jar"] == {"sid": "secret"}
+    session.save({"rules": [{**RULE, "extract": RULE["extract"][:1]}]})
+    assert session.state["app"]["values"] == {"csrf": "c"}
+    session.save({"rules": [{**RULE, "hosts": ["other.test"]}]})
+    assert "app" not in session.state
+
+
+@pytest.mark.asyncio
+async def test_a_login_that_ends_after_the_hosts_changed_teaches_nothing() -> None:
+    async def send(*_args: Any) -> Any:
+        session.save({"rules": [{**RULE, "hosts": ["other.test"]}]})
+        return 200, [["Set-Cookie", "sid=secret"]], b"", "r"
+
+    session = session_module.Session(Context({"login-flow": LOGIN}), FREE, send=send)
+    session.save({"rules": [RULE]})
+    with pytest.raises(session_module.SessionError, match="changed"):
+        await session.login({"rule": "app"})
+    assert "app" not in session.state
+
+
+def test_a_setter_does_not_send_the_request_to_its_host_header() -> None:
+    session = session_module.Session(Context({}), FREE)
+    session.save({"rules": [RULE]})
+    session.state["app"] = {"values": {"csrf": "new", "token": "t"}}
+    flow = _flow(path="/save?csrf=old")
+    flow.request.headers["Host"] = "other.test"
+    session.request(flow)
+    assert (flow.request.host, flow.request.path, flow.request.headers["Host"]) == ("app.test", "/save?csrf=new", "other.test")
+
+
+def test_patterns_that_can_hang_are_refused_and_switched_off_when_stored() -> None:
+    bad = {**RULE, "expired": {"status": [401], "pattern": r"(\w+\s?)*;"}}
+    with pytest.raises(rules.RuleError, match="hang"):
+        rules.validate_rule(bad)
+    context = Context({})
+    context.storage.set("session.rules", [{**rules.validate_rule(RULE), "expired": {**bad["expired"], "login_redirect": True}},
+                                          {**rules.validate_rule(RULE), "id": "good"}, {"id": "half"}])
+    session = session_module.Session(context, FREE)
+    assert [(r["id"], r["enabled"]) for r in session.rules()] == [("app", False), ("good", True), ("half", False)]
+    session.response(_flow(body=b"a" * 40 + b"!"))  # would hang
+    session.request(_flow())
+    assert any("switched off" in e["message"] for e in session.view({})["events"])

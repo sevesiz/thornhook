@@ -45,6 +45,7 @@ class Session:
         self.pacer = pacer
         self.send = send or (lambda *args: replay_send(*args, source="thornhook-session", marks={MARK: True}))
         self._rules: list[dict[str, Any]] | None = None
+        self.refused: set[str] = set()  # saved rules this version does not accept
         self.state: dict[str, dict[str, Any]] = {}
         self.events: deque[dict[str, Any]] = deque(maxlen=200)
         # tasks.create returns a Disposable, not a Task, so track running logins here.
@@ -55,8 +56,19 @@ class Session:
 
     def rules(self) -> list[dict[str, Any]]:
         if self._rules is None:
-            self._rules = list(self.context.storage.get(RULES_KEY, []))
+            self._rules = [rule for raw in self.context.storage.get(RULES_KEY, []) if (rule := self._stored_rule(raw)) is not None]
         return self._rules
+
+    def _stored_rule(self, raw: Any) -> dict[str, Any] | None:
+        """A saved rule as it is, or switched off when this version refuses it."""
+        try:
+            return validate_rule(raw)
+        except (RuleError, AttributeError, TypeError, ValueError) as exc:
+            if not isinstance(raw, dict) or not isinstance(raw.get("id"), str):
+                return None
+            self.refused.add(raw["id"])
+            self._event(raw["id"], f"switched off: {exc}")
+            return {"login": None, **raw, "enabled": False}
 
     def save(self, event: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -65,13 +77,27 @@ class Session:
             raise SessionError(str(exc)) from exc
         if len({r["id"] for r in rules}) != len(rules):
             raise SessionError("rule ids must be unique")
+        before = {r["id"]: r for r in self.rules()}
         self.context.storage.set(RULES_KEY, rules)
         self._rules = rules
+        self.refused.clear()
+        for rule in rules:
+            self._forget_what_changed(before.get(rule["id"]), rule)
         for rule_id in list(self.state):
             if rule_id not in {r["id"] for r in rules}:
                 self.state.pop(rule_id)
         self._event(None, f"saved {len(rules)} rule(s)")
         return self.view({})
+
+    def _forget_what_changed(self, old: Mapping[str, Any] | None, new: Mapping[str, Any]) -> None:
+        """A session belongs to the hosts it was learned from, a value to its pattern."""
+        if old is None or old.get("hosts") != new["hosts"]:
+            self.state.pop(new["id"], None)
+            return
+        values = self.state.get(new["id"], {}).get("values", {})
+        for name in list(values):
+            if [e for e in old.get("extract") or [] if e["name"] == name] != [e for e in new["extract"] if e["name"] == name]:
+                values.pop(name)
 
     def view(self, _event: Mapping[str, Any]) -> dict[str, Any]:
         return {
@@ -109,11 +135,13 @@ class Session:
                 continue
             headers = [[k, v] for k, v in request.headers.items(multi=True)]
             body = request.get_content(strict=False) or b""
-            url, new_headers, new_body, changed = apply(rule, self.state.get(rule["id"], {}), request.pretty_url, headers, body)
+            url, new_headers, new_body, changed = apply(rule, self.state.get(rule["id"], {}), request.url, headers, body)
             if not changed:
                 continue
-            if url != request.pretty_url:
-                request.url = url
+            if url != request.url:
+                # Only the query can change; setting the whole URL would also replace Host.
+                after_scheme = url.split("://", 1)[1]
+                request.path = after_scheme[after_scheme.index("/"):]
             if new_body != body:
                 request.content = new_body
             request.headers.clear()
@@ -165,6 +193,8 @@ class Session:
         rule = next((r for r in self.rules() if r["id"] == event.get("rule")), None)
         if rule is None:
             raise SessionError("no such rule")
+        if rule["id"] in self.refused:
+            raise SessionError("this rule is switched off because a part of it is not accepted; correct and save it first")
         if not rule["login"]:
             raise SessionError("pick a login request for this rule first")
         try:
@@ -183,6 +213,9 @@ class Session:
         except Exception as exc:
             self._event(rule["id"], f"login failed: {exc or type(exc).__name__}")
             raise SessionError(f"login failed: {exc}") from exc
+        now = next((r for r in self.rules() if r["id"] == rule["id"]), None)
+        if now is None or now["hosts"] != rule["hosts"]:
+            raise SessionError("the rule was changed while its login was under way; log in again")
         state = self.state.setdefault(rule["id"], {})
         learn(rule, state, headers, body)
         after = self._flat(rule["id"])

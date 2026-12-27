@@ -35,6 +35,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from lanius_sdk import PluginApiError
 
+from .regex_guard import problem
+
 TYPES = ("passive", "request", "input")
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 CONFIDENCES = ("tentative", "firm", "certain")
@@ -98,6 +100,25 @@ def parse(text: str) -> list[dict[str, Any]]:
     if len(rules) > MAX_RULES:
         raise RuleError(f"at most {MAX_RULES} rules")
     return rules
+
+
+def parse_stored(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """The rules that can be used, and why the others cannot."""
+    try:
+        return parse(text), []
+    except RuleError as exc:
+        whole = str(exc)
+    rules: list[dict[str, Any]] = []
+    refused = []
+    for number, part in enumerate(split_documents(text), 1):
+        try:
+            (rule,) = parse(part)
+            if any(rule["id"] == other["id"] for other in rules):
+                raise RuleError(f"rule 1 ({rule['id']}): another rule has this id")
+            rules.append(rule)
+        except RuleError as exc:
+            refused.append(str(exc).replace("rule 1", f"rule {number}", 1))
+    return rules[:MAX_RULES], refused or [whole]
 
 
 # --- validation --------------------------------------------------------------------------
@@ -165,7 +186,10 @@ def _regex(value: Any, what: str, *, inputs: bool) -> str:
     except (re.error, OverflowError, RecursionError) as exc:
         raise RuleError(f"{what}: invalid regular expression: {exc}") from exc
     if _unbounded_inside_unbounded(tree):
-        raise RuleError(f"{what}: a repeat without an upper limit inside another one can hang; limit one, like {{1,50}}")
+        raise RuleError(f"{what}: a repeat without an upper limit inside another one can hang; put something fixed between them and limit one, like (?:\\w{{1,50}},)*")
+    reason = problem(plain)
+    if reason:
+        raise RuleError(f"{what}: {reason}")
     return pattern
 
 

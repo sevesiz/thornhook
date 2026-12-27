@@ -39,12 +39,14 @@ from .common_access import compare_access, login_of, requests_needed
 from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, agent_limits, agent_room, shared_pacer
 from .common_replay import replay_send as common_send, stored_request
+from .regex_guard import problem
 from .spec import ModuleSpec
 
 CONFIG_KEY = "authz.config"
 RESULTS_KEY = "authz.results"
 MAX_RESULTS = 500
 MAX_PROFILES = 10
+MAX_DETECTOR = 500
 QUEUE_SIZE = 200
 WORKERS = 2
 REPORT_CHECK = "authz-report"
@@ -58,6 +60,10 @@ Sender = Callable[[str, str, list[list[str]], bytes, str], Awaitable[tuple[int |
 
 class AuthzError(PluginApiError):
     pass
+
+
+class _Stopped(Exception):
+    """The person stopped the testing this request was captured for."""
 
 
 def _default_config() -> dict[str, Any]:
@@ -77,6 +83,7 @@ class Authz:
         self.queue: asyncio.Queue[dict[str, Any]] | None = None
         self.workers: list[Any] = []
         self.seen: set[str] = set()
+        self.round = 0  # goes up with every stop: what was captured before it is not sent any more
         self.stats = {"queued": 0, "tested": 0, "dropped": 0, "skipped": 0}
         # Read on every proxied response, so kept in memory, not re-read from the project.
         self._config: dict[str, Any] | None = None
@@ -88,11 +95,29 @@ class Authz:
     def config(self) -> dict[str, Any]:
         if self._config is None:
             self._config = {**_default_config(), **self.context.storage.get(CONFIG_KEY, {})}
+            try:
+                self._detector(self._config["detector"])
+            except AuthzError as exc:  # saved by another version
+                self.context.log.warning("the saved enforcement pattern is not used: %s", exc)
+                self._config["detector"] = ""
         return self._config
 
     def profiles(self, config: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
         config = config or self.config()
         return ([ANONYMOUS] if config.get("anonymous", True) else []) + list(config.get("profiles") or [])
+
+    @staticmethod
+    def _detector(pattern: str) -> str:
+        if len(pattern) > MAX_DETECTOR:
+            raise AuthzError(f"the enforcement pattern is longer than {MAX_DETECTOR} characters")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise AuthzError(f"invalid enforcement pattern: {exc}") from exc
+        reason = problem(pattern)
+        if reason:
+            raise AuthzError(f"enforcement pattern: {reason}")
+        return pattern
 
     def save_config(self, event: Mapping[str, Any]) -> dict[str, Any]:
         config = dict(self.config())
@@ -106,12 +131,7 @@ class Authz:
         if "anonymous" in event:
             config["anonymous"] = bool(event["anonymous"])
         if "detector" in event:
-            detector = str(event.get("detector") or "")
-            try:
-                re.compile(detector)
-            except re.error as exc:
-                raise AuthzError(f"invalid enforcement pattern: {exc}") from exc
-            config["detector"] = detector[:500]
+            config["detector"] = self._detector(str(event.get("detector") or ""))
         if "profiles" in event:
             try:
                 profiles = [validate_profile(_unmask(p, config["profiles"])) for p in event.get("profiles") or []]
@@ -128,6 +148,8 @@ class Authz:
                 raise AuthzError("add a profile before starting")
             config["running"] = running
         self.context.storage.set(CONFIG_KEY, config)
+        if self.config()["running"] and not config["running"]:
+            self.round += 1
         self._config = config
         return self.state({})
 
@@ -168,11 +190,15 @@ class Authz:
         self.enqueue({
             "flow_id": flow.id, "method": request.method, "url": request.pretty_url, "headers": headers,
             "body": request.raw_content or b"", "http_version": request.http_version,
-            "status": flow.response.status_code, "response": flow.response.get_content(strict=False) or b"",
+            "status": flow.response.status_code, "response": flow.response.get_content(strict=False) or b"", "round": self.round,
         })
 
+    @staticmethod
+    def _key(item: Mapping[str, Any]) -> str:
+        return hashlib.sha256(f"{item['method']} {item['url']}".encode() + b"\0" + item["body"]).hexdigest()
+
     def enqueue(self, item: dict[str, Any], *, force: bool = False) -> bool:
-        key = hashlib.sha256(f"{item['method']} {item['url']}".encode() + b"\0" + item["body"]).hexdigest()
+        key = self._key(item)
         if key in self.seen and not force:
             return False
         if self.queue is None:
@@ -195,6 +221,8 @@ class Authz:
             try:
                 result = await self.test(item)
                 await asyncio.to_thread(self._record, result)
+            except _Stopped:
+                self.seen.discard(self._key(item))
             except Exception:  # one bad request must not stop the worker
                 self.context.log.warning("authorization test failed for %s", item.get("url"), exc_info=True)
             finally:
@@ -205,13 +233,20 @@ class Authz:
     async def test(self, item: Mapping[str, Any]) -> dict[str, Any]:
         config = self.config()
         outcomes = []
+
+        async def send(headers: list[list[str]]) -> Any:
+            # Looked at right before sending: the wait for its turn can be long.
+            if item.get("round", self.round) != self.round:
+                raise _Stopped
+            return await self.send(item["method"], item["url"], headers, item["body"], item.get("http_version") or "HTTP/1.1")
+
         for profile in self.profiles(config):
             headers = apply_profile(item["headers"], profile)
             try:
-                status, response_headers, body, flow_id = await self.pacer.send(lambda: self.send(
-                    item["method"], item["url"], headers, item["body"], item.get("http_version") or "HTTP/1.1"
-                ))
+                status, response_headers, body, flow_id = await self.pacer.send(lambda: send(headers))
                 error = None
+            except _Stopped:
+                raise
             except Exception as exc:  # timeout, scope guard, connection, server too busy
                 status, response_headers, body, flow_id, error = None, [], b"", None, str(exc) or type(exc).__name__
             location = next((v for k, v in response_headers if k.lower() == "location"), "")

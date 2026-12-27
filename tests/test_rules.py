@@ -267,3 +267,37 @@ async def test_agents_are_not_told_to_confirm_what_they_cannot() -> None:
             await unsafe.attempt({"rule": rule, "flow_id": "f"})
     finally:
         pace.BY_AGENT.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_folder_does_not_change_the_host() -> None:
+    text = "id: b\ntype: request\nseverity: low\nsend: [{path: '{{dir}}.bak'}]\nmatch: {status: 200}\n"
+    rules, sent = make(text, lambda *_: (404, [], b""))
+    rules.context.flows.get("f")["path"] = "/page"
+    await rules.request_check(SCAN)
+    assert [s[1] for s in sent] == ["/.bak"]
+
+
+@pytest.mark.parametrize("pattern", [
+    r"(?:\w{1,50})+$", r"(?:a|aa)+$", r"(?>(?:a+)+$)", r"(\w+\s?)*;", r"(?:a|b|ab)*c", r"(?:a?b?)*c", r"(?:\s*\w+\s*)*;",
+    r"(?i:xa|Xa)+y", r"(?=(?:a|aa)*b)", r"(?:[a-c]x|[b-d]x)*e", r"(?:\d{1,3}\.?){20}x",
+])
+def test_regexes_that_can_hang_are_refused(pattern: str) -> None:
+    with pytest.raises(logic.RuleError, match="can hang"):
+        rule(match={"body": pattern})
+
+
+def test_regexes_that_only_look_dangerous_are_allowed() -> None:
+    for pattern in (r"(?:.*\n)?x", r"(?:\d{1,3}\.){3}\d{1,3}", r"(?:[^\"\\]|\\.)*\"", r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}",
+                    r"(?:foo|bar|baz)+", r"\w+@\w+\.\w{2,10}", r"(?:,\d{3})*\.", r"(?:<li>[^<]{1,80}</li>\s?)+", r"[A-Za-z0-9+/]{40}"):
+        rule(match={"body": pattern})
+
+
+def test_one_stored_rule_that_is_now_refused_does_not_take_the_others_along() -> None:
+    good = "id: a\ntype: passive\nseverity: low\nmatch: {status: 500}\n"
+    rules, _ = make(good)
+    rules.context.storage.set(rules_module.TEXT_KEY, good + "---\n" + good.replace("id: a", "id: b").replace("{status: 500}", "{body: '(?:a|aa)+$'}"), scope="user")
+    fresh = rules_module.Rules(rules.context, FREE)
+    view = fresh.view({})
+    assert [r["id"] for r in view["rules"]] == ["a"] and "hang" in view["refused"][0] and "(b)" in view["refused"][0]
+    assert "id: b" in view["text"]

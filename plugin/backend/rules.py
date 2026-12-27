@@ -32,6 +32,7 @@ from .rules_logic import (
     location,
     matches,
     parse,
+    parse_stored,
     split_documents,
 )
 from .spec import ModuleSpec
@@ -52,6 +53,7 @@ class Rules:
         self.pacer = pacer
         self.send = send or (lambda *args: replay_send(*args, source="replay"))
         self._rules: list[dict[str, Any]] | None = None
+        self.refused: list[str] = []  # saved rules this version does not accept, and why
         # (check, flow) -> the one rule to run there, set by Try
         self.only: dict[tuple[str, str], str] = {}
         self.tries: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
@@ -63,17 +65,17 @@ class Rules:
 
     def rules(self) -> list[dict[str, Any]]:
         if self._rules is None:
-            try:
-                self._rules = parse(self.text())
-            except RuleError:  # written by another version
-                self.context.log.warning("the saved rules cannot be read", exc_info=True)
-                self._rules = []
+            # Written by another version, a rule may be refused now; the others still work.
+            self._rules, self.refused = parse_stored(self.text())
+            if self.refused:
+                self.context.log.warning("saved rules left out: %s", "; ".join(self.refused))
         return self._rules
 
     def view(self, _event: Mapping[str, Any]) -> dict[str, Any]:
+        rules = self.rules()
         return {
-            "text": self.text(),
-            "rules": [{k: rule[k] for k in ("id", "name", "type", "severity", "enabled")} for rule in self.rules()],
+            "text": self.text(), "refused": self.refused,
+            "rules": [{k: rule[k] for k in ("id", "name", "type", "severity", "enabled")} for rule in rules],
         }
 
     def save(self, event: Mapping[str, Any]) -> dict[str, Any]:
@@ -85,7 +87,7 @@ class Rules:
         except RuleError as exc:
             raise RulesError(str(exc)) from exc
         self.context.storage.set(TEXT_KEY, text, scope="user")
-        self._rules = rules
+        self._rules, self.refused = rules, []
         return self.view({})
 
     def add(self, text: str) -> dict[str, Any]:
@@ -188,6 +190,8 @@ class Rules:
                     continue  # the original changes data; a rule can set method: GET to run here
                 values = {**location(parts.hostname or "", parts.path), "random": secrets.token_hex(4)}
                 path = fill(send["path"], values) if send["path"] is not None else None
+                if path is not None and not path.startswith("/"):
+                    path = f"/{path}"  # an empty {{dir}}: without the slash it would continue the host name
                 names = {name.lower() for name, _ in send["headers"]} | {"content-length", "content-type"}
                 headers = [h for h in item["headers"] if h[0].lower() not in names]
                 headers += [[name, fill(value, values)] for name, value in send["headers"]]

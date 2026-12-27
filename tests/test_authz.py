@@ -364,3 +364,45 @@ async def test_one_wrong_id_does_not_stop_a_comparison() -> None:
     stored[other]["flow_id"] = other
     stored["aaaaaaaa-7777-4111-8111-111111111112"] = {**_stored(), "flow_id": "aaaaaaaa-7777-4111-8111-111111111112"}
     assert "did you mean" not in (await authz.compare([good, "aaaaaaaa-0000"], {"bob": other}))["not_tested"]["aaaaaaaa-0000"]  # two are alike
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_what_was_captured_but_not_what_was_asked_for() -> None:
+    calls: list[str] = []
+    first, go = asyncio.Event(), asyncio.Event()
+
+    async def send(_method: str, url: str, *_rest: Any) -> Any:
+        calls.append(url)
+        first.set()
+        await go.wait()
+        return 401, [], b"", "r"
+
+    context = Context({"f1": {**_stored(), "path": "/asked"}})
+    authz = authz_module.Authz(context, FREE, send=send)
+    authz.save_config({"hosts": ["app.test"], "running": True, "profiles": [{"id": "bob", "name": "Bob", "set": [["Cookie", "s=bob"]]}]})
+    for number in range(20):
+        authz.response(_flow(path=f"/p{number}"))
+    authz.test_flow({"flow_id": "f1"})
+    await asyncio.wait_for(first.wait(), 5)
+    under_way = len(calls)
+    authz.save_config({"running": False})
+    authz.save_config({"running": True})  # what waited from before the stop stays stopped
+    go.set()
+    await asyncio.wait_for(authz.queue.join(), 5)
+    assert [url for url in calls[under_way:] if "/asked" not in url] == []
+    assert len([url for url in calls if "/asked" in url]) == 2
+    authz.response(_flow(path="/p19"))  # never tested, so it is taken again
+    await asyncio.wait_for(authz.queue.join(), 5)
+    assert calls[-1].endswith("/p19")
+    for task in context.tasks.created:
+        task.cancel()
+
+
+def test_a_detector_that_can_hang_or_is_too_long_is_refused() -> None:
+    authz = authz_module.Authz(Context(), FREE, send=server({})[0])
+    for detector, message in ((r"(\w+\s?)*;", "hang"), ("(" + "a" * 600 + ")", "500")):
+        with pytest.raises(authz_module.AuthzError, match=message):
+            authz.save_config({"detector": detector})
+    context = Context()
+    context.storage.set("authz.config", {"detector": r"(\w+\s?)*;"})  # saved by an older version
+    assert authz_module.Authz(context, FREE, send=server({})[0]).config()["detector"] == ""
