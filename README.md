@@ -1,3 +1,5 @@
+![Thornhook, a web security testing toolkit for Lanius. A list of requests in which one stands out: bob reads an order of alice.](docs/banner.png)
+
 # Thornhook
 
 An unofficial web security testing toolkit for [Lanius](https://github.com/mirusu400/Lanius), installed as one Lanius plugin. Not affiliated with or endorsed by the Lanius project.
