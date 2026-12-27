@@ -33,6 +33,7 @@ function runBlock(run, open) {
 
 function show(next) {
   view = next;
+  if (armed && armed.what !== summary()) { clearTimeout(armedTimer); armed = null; } // it asked about something else
   $('ra-entries').replaceChildren(view.entries.length ? element('table', { className: 'grid' },
     element('thead', {}, element('tr', {}, ...['Copies', 'Request', ''].map((h) => element('th', { textContent: h })))),
     element('tbody', {}, ...view.entries.map((entry) => {
@@ -47,7 +48,7 @@ function show(next) {
   const ready = !view.busy && view.total >= 2 && view.total <= view.limit;
   for (const [id, words] of [['ra-together', 'at once'], ['ra-turn', 'one after another']]) {
     $(id).disabled = !ready;
-    if (armed !== id) $(id).textContent = `Send ${view.total} ${words}`;
+    if (armed?.id !== id) $(id).textContent = `Send ${view.total} ${words}`;
   }
   $('ra-over').hidden = view.total <= view.limit;
   $('ra-over').textContent = `at most ${view.limit} requests`;
@@ -79,6 +80,7 @@ async function change(flowId, copies) {
 // Every send takes a second click, on a button that says what will happen.
 let armed = null;
 let armedTimer = null;
+const summary = () => JSON.stringify(view.entries.map((entry) => [entry.flow_id, entry.copies]));
 function disarm() {
   clearTimeout(armedTimer);
   armed = null;
@@ -86,15 +88,15 @@ function disarm() {
 }
 async function send(id, together) {
   fail(null);
-  if (armed !== id) {
+  if (armed?.id !== id) {
     disarm();
-    armed = id;
+    armed = { id, total: view.total, what: summary() };
     const methods = [...new Set(view.entries.map((entry) => entry.method))].join(', ');
     $(id).textContent = `Really send ${view.total} ${methods} requests to ${view.entries[0].url.split('/')[2]}?`;
     armedTimer = setTimeout(disarm, 5000);
     return;
   }
-  const confirmed = view.total;
+  const confirmed = armed.total;
   disarm();
   try {
     show(await invoke('race-start', { together, confirmed }));

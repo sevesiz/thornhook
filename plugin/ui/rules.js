@@ -5,6 +5,8 @@ const $ = (id) => document.getElementById(id);
 let saved = null;
 let flow = null;
 let timer = null;
+let armed = null; // the rule whose button asks for a second click
+let armedTimer = null;
 
 function element(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -29,7 +31,8 @@ function showList(tries = {}) {
   $('ru-list').replaceChildren(saved.rules.length ? element('table', { className: 'grid' },
     element('thead', {}, element('tr', {}, ...['Rule', 'Type', 'Severity', '', 'Result'].map((h) => element('th', { textContent: h })))),
     element('tbody', {}, ...saved.rules.map((rule) => {
-      const button = element('button', { type: 'button', textContent: 'Try', disabled: !flow });
+      const button = element('button', { type: 'button', textContent: armed === rule.id && flow ? `Send ${flow.method} repeatedly?` : 'Try', disabled: !flow });
+      button.dataset.rule = rule.id;
       button.addEventListener('click', () => attempt(rule, button));
       return element('tr', {},
         element('td', {}, element('span', { textContent: rule.name }), element('div', { className: 'mono muted', textContent: rule.enabled ? rule.id : `${rule.id} (off)` })),
@@ -49,18 +52,24 @@ async function progress() {
   }
 }
 
-let armed = null;
+function arm(ruleId) {
+  clearTimeout(armedTimer);
+  armed = ruleId;
+  for (const button of $('ru-list').querySelectorAll('button')) {
+    button.textContent = button.dataset.rule === armed ? `Send ${flow.method} repeatedly?` : 'Try';
+  }
+  armedTimer = armed === null ? null : setTimeout(() => arm(null), 4000);
+}
+
 async function attempt(rule, button) {
   fail(null);
   // Two clicks before a request that can change data is sent many times.
   const unsafe = rule.type === 'input' && !flow.reads_only;
   if (unsafe && armed !== rule.id) {
-    armed = rule.id;
-    button.textContent = `Send ${flow.method} repeatedly?`;
-    setTimeout(() => { armed = null; button.textContent = 'Try'; }, 4000);
+    arm(rule.id);
     return;
   }
-  armed = null;
+  arm(null);
   button.disabled = true;
   try {
     showList((await invoke('rules-try', { rule: rule.id, flow_id: flow.id, allow_unsafe: unsafe })).tries);
@@ -77,6 +86,7 @@ async function refresh() {
     const edited = !first && $('ru-text').value !== saved.text;
     saved = await invoke('rules-view');
     if (!edited) $('ru-text').value = saved.text;
+    if (saved.refused?.length) fail(`Not used: ${saved.refused.join('; ')}`);
     await progress();
   } catch (reason) {
     fail(reason);
@@ -85,6 +95,7 @@ async function refresh() {
 
 async function select(id) {
   fail(null);
+  arm(null);
   flow = null;
   try {
     flow = { id, ...(await invoke('rules-describe', { flow_id: id })) };
