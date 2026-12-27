@@ -29,7 +29,9 @@ function moduleItem(module) {
 async function refresh() {
   try {
     const status = await invoke('status');
-    document.getElementById('version').textContent = `${status.version} (SDK ${status.sdk})`;
+    const version = document.getElementById('version');
+    version.textContent = `${status.version} by Sihyeon Park`;
+    version.title = `SDK ${status.sdk}`;
     document.getElementById('rate').value = status.requests_per_second;
     document.getElementById('jitter').value = status.jitter_percent;
     list.replaceChildren(...status.modules.map(moduleItem));

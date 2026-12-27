@@ -7,7 +7,7 @@
   </head>
   <body>
     <header class="ui-toolbar">
-      <strong>Thornhook</strong>
+      <div id="brand"><strong>Thornhook</strong><small id="version" class="muted"></small></div>
       <nav id="nav">
         <button type="button" data-panel="overview">Overview</button>
         <button type="button" data-panel="authz">Authorization</button>
@@ -27,7 +27,6 @@
       <span id="rate-state" class="muted"></span>
       <span id="pause" class="ui-error" hidden><span id="pause-text"></span> <button id="pause-resume" type="button">Resume</button></span>
       <span id="slowed" class="muted" title="After the server asked for less traffic. It rises again while answers are good." hidden></span>
-      <span id="version" class="muted"></span>
     </header>
 
     <section id="overview" class="panel">
