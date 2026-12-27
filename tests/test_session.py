@@ -279,3 +279,24 @@ def test_module_registers_in_the_real_host(host) -> None:
     listed = host.registry.list()
     assert f"{PLUGIN_ID}.session-use-login" in {a["id"] for a in listed["actions"]}
     assert f"{PLUGIN_ID}.session_login" in {t["id"] for t in listed["mcp_tools"]}
+
+
+@pytest.mark.parametrize(("entry", "kept", "covered", "not_covered"), [
+    ("app.test:8080", "app.test:8080", [("app.test", 8080), ("api.app.test", 8080)], [("app.test", 80), ("app.test", None)]),
+    ("http://App.test:8080/login", "app.test:8080", [("app.test", 8080)], [("app.test", 81)]),
+    ("*.app.test", "app.test", [("a.app.test", 1), ("app.test", 80)], [("xapp.test", 80)]),
+    ("app_dev.test", "app_dev.test", [("app_dev.test", 5)], []),
+    ("[::1]:8080", "[::1]:8080", [("::1", 8080)], [("::1", 80)]),
+    ("::1", "::1", [("::1", 8080)], [("::2", 80)]),
+])
+def test_a_rule_may_name_a_port(entry: str, kept: str, covered: list, not_covered: list) -> None:
+    rule = rules.validate_rule({"id": "a", "hosts": [entry], "tools": ["replay"]})
+    assert rule["hosts"] == [kept]
+    assert all(rules.covers(rule, h, "replay", p) for h, p in covered)
+    assert not any(rules.covers(rule, h, "replay", p) for h, p in not_covered)
+
+
+@pytest.mark.parametrize("entry", ["app test", "a@b", "app.test:http", "http://"])
+def test_what_is_not_a_host_is_refused(entry: str) -> None:
+    with pytest.raises(rules.RuleError, match="not a host"):
+        rules.validate_rule({"id": "a", "hosts": [entry], "tools": ["replay"]})

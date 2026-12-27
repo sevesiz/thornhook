@@ -105,7 +105,7 @@ class Session:
             return
         request = flow.request
         for rule in self.rules():
-            if not covers(rule, request.host, tool):
+            if not covers(rule, request.host, tool, request.port):
                 continue
             headers = [[k, v] for k, v in request.headers.items(multi=True)]
             body = request.get_content(strict=False) or b""
@@ -130,7 +130,7 @@ class Session:
         headers = [[k, v] for k, v in response.headers.items(multi=True)]
         body = response.get_content(strict=False) or b""
         for rule in self.rules():
-            if not covers(rule, request.host):
+            if not covers(rule, request.host, port=request.port):
                 continue
             state = self.state.setdefault(rule["id"], {})
             changed = learn(rule, state, headers, body)

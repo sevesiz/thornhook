@@ -1,11 +1,12 @@
 """Scripts: review the JavaScript a site sends (the code-review module).
 
 A passive check reads every in-scope script and page as it is captured and
-keeps a per-host summary in the project: endpoints, secrets, DOM sinks and
+keeps a summary per host and port in the project: endpoints, secrets, DOM sinks and
 sources, postMessage listeners, libraries with known problems, and source
 maps. Findings that matter on their own become Issues. The Thornhook tab and
 MCP tools read the summary, and a script can be analyzed in full from HTTP
-history (the passive check sees at most the first 1 MiB of a body).
+history. Lanius hands the passive check at most the first 1 MiB of a body;
+longer ones are read from the history, at once or when the summary is opened.
 
 Nothing here sends requests. A source map is analyzed when it is captured,
 for example after opening its URL through the proxy.
@@ -40,6 +41,9 @@ MAX_MAPS_PER_HOST = 100
 FULL_BODY_LIMIT = 16 * 1024 * 1024
 STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only, up to 128
 HOSTS_KEY = "scripts-hosts"
+PASSIVE_LIMIT = 1024 * 1024  # what Lanius hands to a passive check
+MAX_PENDING = 50
+MAX_PAGES = 50  # of 100 requests, for what was called already
 
 
 class ScriptsError(PluginApiError):
@@ -56,6 +60,21 @@ def _url(snapshot: Mapping[str, Any]) -> str:
     return f"{scheme}://{authority}{snapshot.get('path') or '/'}"
 
 
+def _site(host: Any, port: Any) -> str:
+    """The name of a summary: the host, and the port when it is not the usual one."""
+    name = str(host or "").lower()
+    if port in (None, 80, 443):
+        return name
+    return f"[{name}]:{port}" if ":" in name else f"{name}:{port}"
+
+
+def _may_be_cut(snapshot: Mapping[str, Any]) -> bool:
+    """Whether the body may be only the start of the real one, or a compressed one that was cut."""
+    length = next((str(v) for k, v in snapshot.get("response_headers") or [] if str(k).lower() == "content-length"), "")
+    body = str(snapshot.get("response_body") or "")
+    return (length.isdigit() and int(length) >= PASSIVE_LIMIT) or len(body) * 4 >= PASSIVE_LIMIT and len(body.encode("utf-8", "replace")) >= PASSIVE_LIMIT - 4
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:24]
 
@@ -67,7 +86,7 @@ def _key(host: str) -> str:
 def _empty_summary() -> dict[str, Any]:
     return {
         "scripts": {}, "endpoints": [], "secrets": [], "sinks": {}, "sources": {},
-        "listeners": [], "libraries": {}, "advisories": [], "maps": [],
+        "listeners": [], "libraries": {}, "advisories": [], "maps": [], "pending": {},
     }
 
 
@@ -110,8 +129,31 @@ class Scripts:
         kind = content_kind(snapshot)
         if kind is None:
             return []
+        flow_id = str(snapshot.get("flow_id") or "")
+        if flow_id and _may_be_cut(snapshot):
+            try:
+                snapshot = self._whole(flow_id)
+            except PluginApiError:  # not in the history yet, or too large: tried again when the summary is opened
+                self._merge(_site(snapshot.get("host"), snapshot.get("port")), _url(snapshot), pending=flow_id)
+        return self._review(kind, snapshot)
+
+    def _whole(self, flow_id: str) -> dict[str, Any]:
+        flow = self.context.flows.get(flow_id, in_scope_only=False)
+        return {**flow, "response_body": _decode_body(flow)}
+
+    def _finish(self, site: str) -> None:
+        """Read what the passive check saw only the start of."""
+        for url, flow_id in dict(self.context.storage.get(_key(site), {}).get("pending") or {}).items():
+            try:
+                snapshot = self._whole(flow_id)
+            except PluginApiError:
+                continue  # stays listed as not read in full
+            self._review(content_kind(snapshot) or "script", snapshot)
+            self._merge(site, url, pending="")
+
+    def _review(self, kind: str, snapshot: Mapping[str, Any]) -> list[ScanIssue]:
         url = _url(snapshot)
-        host = str(snapshot.get("host") or "").lower()
+        host = _site(snapshot.get("host"), snapshot.get("port"))
         body = str(snapshot.get("response_body") or "")
         if kind == "source_map":
             summary = source_map(body)
@@ -135,12 +177,19 @@ class Scripts:
     def _merge(
         self, host: str, url: str, *, result: Mapping[str, Any] | None = None, reference: str | None = None,
         maps: list[dict[str, Any]] | None = None, endpoints: Iterable[str] = (),
-        secrets: Iterable[Mapping[str, Any]] = (),
+        secrets: Iterable[Mapping[str, Any]] = (), pending: str | None = None,
     ) -> None:
+        """pending: the flow whose body still has to be read in full; empty once it was."""
         with self.lock:
             key = _key(host)
             summary = self.context.storage.get(key, _empty_summary())
+            waiting = summary.setdefault("pending", {})
             changed = False
+            if pending == "":
+                changed = waiting.pop(url, None) is not None
+            elif pending and waiting.get(url) != pending and (url in waiting or len(waiting) < MAX_PENDING):
+                waiting[url] = pending
+                changed = True
             if result is not None:
                 entry = {
                     "bytes": result["bytes"], "secrets": len(result["secrets"]), "endpoints": len(result["endpoints"]),
@@ -272,21 +321,39 @@ class Scripts:
         return {"hosts": out}
 
     def host(self, event: Mapping[str, Any]) -> dict[str, Any]:
-        host = event.get("host")
-        if not isinstance(host, str) or host.lower() not in self.context.storage.get(HOSTS_KEY, []):
-            raise ScriptsError("no scripts captured for that host")
-        return {"host": host.lower(), **self.context.storage.get(_key(host.lower()), _empty_summary())}
+        site = self._known(event.get("host"))
+        self._finish(site)
+        summary = self.context.storage.get(_key(site), _empty_summary())
+        pending = summary.pop("pending", None)
+        return {"host": site, **summary, **({"not_read_in_full": pending} if pending else {})}
+
+    def _known(self, text: Any) -> str:
+        """The summary meant by a host, a host and port, or an address."""
+        known = self.context.storage.get(HOSTS_KEY, [])
+        asked = str(text or "").strip().lower().rpartition("://")[2]
+        asked = re.split(r"[/?#]", asked)[0].rpartition("@")[2]
+        name = re.sub(r":\d*$", "", asked)
+        if asked in known:
+            return asked
+        if asked in (f"{name}:80", f"{name}:443") and name in known:
+            return name
+        same = [k for k in known if re.sub(r":\d+$", "", k) == name]
+        if asked == name and len(same) == 1:
+            return same[0]
+        listed = ", ".join((same or known)[:20])
+        raise ScriptsError("no scripts captured for that host" + (f"; there are some for {listed}" if listed else ""))
 
     def unseen(self, host: str) -> dict[str, Any]:
         """A host's summary for an agent: first what its scripts name and nobody has called."""
         summary = self.host({"host": host})
         called: set[str] = set()
-        cursor, anchor = None, None
-        for _ in range(50):
+        cursor, anchor, complete = None, None, False
+        for _ in range(MAX_PAGES):
             page = self.context.flows.page(limit=100, cursor=cursor, anchor=anchor, in_scope_only=False, body_limit=1)
             anchor, cursor = page.get("anchor", anchor), page.get("next_cursor")
-            called |= {f"{str(i.get('method')).upper()} {_shape(str(i.get('path') or '/'))}" for i in page.get("items", []) if str(i.get("host")).lower() == summary["host"]}
+            called |= {f"{str(i.get('method')).upper()} {_shape(str(i.get('path') or '/'))}" for i in page.get("items", []) if _site(i.get("host"), i.get("port")) == summary["host"]}
             if not page.get("has_more") or not cursor:
+                complete = True
                 break
         paths = {c.partition(" ")[2] for c in called}
 
@@ -294,7 +361,11 @@ class Scripts:
             method, _, path = endpoint.rpartition(" ")
             if path.startswith(("http:", "https:", "//")):
                 parts = urlsplit(path)
-                if (parts.hostname or "") != summary["host"]:
+                try:
+                    port = parts.port
+                except ValueError:
+                    return False
+                if _site(parts.hostname, port) != summary["host"]:
                     return False
                 path = parts.path or "/"
             shape = _shape(path.partition("?")[0].partition("#")[0])
@@ -304,6 +375,7 @@ class Scripts:
 
         useful = {url: s for url, s in summary["scripts"].items() if s["secrets"] or s["sinks"] or s["source_map"] or s["endpoints"] > 1}
         return {"host": summary["host"], "never_requested": [e for e in summary["endpoints"] if not known(e)],
+                **({} if complete else {"note": f"never_requested was compared with the newest {MAX_PAGES * 100} requests only"}),
                 **{k: v for k, v in summary.items() if k not in ("host", "scripts")}, "scripts": useful}
 
     def analyze_flow(self, event: Mapping[str, Any]) -> dict[str, Any]:
@@ -373,7 +445,7 @@ def start(context: PluginContext) -> list[Any]:
         return scripts.hosts({})
 
     def scripts_host(host: str) -> dict[str, Any]:
-        """Endpoints, secrets (masked), DOM sinks, postMessage listeners, libraries and source maps found in one host's scripts."""
+        """host: a name from scripts_hosts, with its port or not. Endpoints, secrets (masked), DOM sinks, postMessage listeners, libraries and source maps found in one host's scripts."""
         return scripts.unseen(host)
 
     def scripts_analyze(flow_id: str) -> dict[str, Any]:
@@ -382,7 +454,7 @@ def start(context: PluginContext) -> list[Any]:
 
     context.mcp.register_tool("scripts_hosts", scripts_hosts, description="Hosts whose captured scripts were reviewed.", read_only=True)
     context.mcp.register_tool("scripts_host", scripts_host, description=(
-        "What one host's scripts reveal. never_requested lists endpoints that the scripts name and the captured traffic never used: "
+        "What one host's scripts reveal; host may carry a port or be an address. never_requested lists endpoints that the scripts name and the captured traffic never used: "
         "often admin, old or half-finished functions, and the first place to look. Also secrets, DOM sinks, libraries, source maps."), read_only=True)
     context.mcp.register_tool("scripts_analyze", scripts_analyze, description="Analyze one captured script in full.", read_only=True)
     return []

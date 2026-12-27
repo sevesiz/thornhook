@@ -266,6 +266,8 @@ class Rules:
             self.tries[key] = entry
             return self.progress({"flow_id": flow_id})
         if rule["type"] == "input" and str(flow.get("method") or "GET").upper() not in METHODS and not event.get("allow_unsafe"):
+            if BY_AGENT.get():
+                raise RulesError(f"{flow.get('method')} can change data, so agents do not try input rules on it; the person can, from the Thornhook tab")
             raise RulesError(f"{flow.get('method')} can change data: confirm that it may be sent many times")
         item = stored_request(flow, str(flow_id))
         problem = await ended_login(item, lambda: self.pacer.send(lambda: self.send(

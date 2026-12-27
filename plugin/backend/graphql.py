@@ -138,7 +138,8 @@ class Graphql:
                 elif isinstance(answer, dict) and answer.get("data"):
                     problem = str(exc)
                 elif problem.startswith("the endpoint"):
-                    problem = f"the endpoint did not answer with a schema (status {status})"
+                    said = f", it said {json.dumps(answer, ensure_ascii=False)[:200]}" if answer else ""
+                    problem = f"the endpoint did not answer with a schema (status {status}{said})"
                 continue
             self._store(item["endpoint"], item["flow_id"], schema)
             return {"endpoint": item["endpoint"], "types": len(schema["types"]), "how": how}
@@ -346,7 +347,10 @@ def start(context: PluginContext) -> list[Any]:
 
     async def graphql_introspect(flow_id: str) -> dict[str, Any]:
         """Load the schema of the GraphQL endpoint a captured request went to."""
-        return await graphql.introspect(flow_id)
+        try:
+            return await graphql.introspect(flow_id)
+        except GraphqlError as exc:
+            raise GraphqlError(f"{exc}. A shorter question may still be answered: try graphql_query with {{ __schema {{ types {{ name fields {{ name }} }} }} }}") from exc
 
     def graphql_operations(endpoint: str = "") -> dict[str, Any]:
         """Endpoints with a loaded schema, and the queries and mutations of one of them."""
@@ -357,11 +361,11 @@ def start(context: PluginContext) -> list[Any]:
         """Write a query or mutation from the schema, with sample variables. Sends nothing."""
         return graphql.write({"endpoint": endpoint, "kind": kind, "name": name, "depth": depth})
 
-    async def graphql_query(flow_id: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    async def graphql_query(flow_id: str, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run a query with a captured request's login. Mutations are refused; a person sends those from the tab."""
         if changes_data(query):
             raise GraphqlError("mutations are sent from the Thornhook tab, by a person")
-        return await graphql.run(flow_id, query, variables)
+        return await graphql.run(flow_id, query, variables or {})
 
     context.mcp.register_tool("graphql_introspect", graphql_introspect, description="Load a GraphQL schema.")
     context.mcp.register_tool("graphql_operations", graphql_operations, description="List GraphQL operations.", read_only=True)

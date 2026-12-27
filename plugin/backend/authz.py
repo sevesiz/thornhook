@@ -36,6 +36,7 @@ from .authz_compare import (
     verdict,
 )
 from .common_access import compare_access, login_of, requests_needed
+from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, agent_limits, agent_room, shared_pacer
 from .common_replay import replay_send as common_send, stored_request
 from .spec import ModuleSpec
@@ -258,13 +259,30 @@ class Authz:
         if not flow_ids or len(flow_ids) > MAX_COMPARED or len(accounts) > MAX_PROFILES:
             raise AuthzError(f"give 1 to {MAX_COMPARED} flow_ids and up to {MAX_PROFILES} accounts")
         BY_AGENT.set(True)
+        stored: dict[str, Mapping[str, Any]] = {}
+        missing, wrong = [], {}
+        for flow_id in dict.fromkeys([*accounts.values(), *flow_ids]):
+            try:
+                stored[flow_id] = self.context.flows.get(flow_id, in_scope_only=False)
+            except PluginApiError as exc:
+                if "not found" in str(exc):
+                    missing.append(flow_id)
+                else:
+                    wrong[flow_id] = str(exc)
+        if missing:
+            wrong.update(await asyncio.to_thread(unknown, self.context.flows, missing))
+        for name, flow_id in accounts.items():
+            if flow_id in wrong:
+                raise AuthzError(f"account {name}: {wrong[flow_id]}")
         logins = {}
         for name, flow_id in accounts.items():
-            logins[name] = login_of(self.context.flows.get(flow_id, in_scope_only=False))
+            logins[name] = login_of(stored[flow_id])
             if not logins[name]:
                 raise AuthzError(f"the request given for {name} carries no login")
-        items = [self._stored(flow_id) for flow_id in dict.fromkeys(flow_ids)]
-        sites = {urlsplit(item["url"]).netloc for item in items} | {urlsplit(self._stored(f)["url"]).netloc for f in accounts.values()}
+        items = [stored_request(stored[flow_id], flow_id) for flow_id in dict.fromkeys(flow_ids) if flow_id in stored]
+        if not items:
+            raise AuthzError("; ".join(list(wrong.values())[:5]))
+        sites = {urlsplit(item["url"]).netloc for item in items} | {urlsplit(stored_request(stored[f], f)["url"]).netloc for f in accounts.values()}
         if len(sites) != 1:
             raise AuthzError("all requests and accounts must be of the same host: a login is not sent anywhere else")
         for item in items:
@@ -276,11 +294,16 @@ class Authz:
             status, _, body, new_id = await self.pacer.send(lambda: self.send(item["method"], item["url"], headers, item["body"], item["http_version"]))
             return status, body, new_id
 
-        return {**await compare_access(items, logins, send, MCP_SECONDS), "requests_up_to": needed}
+        out = await compare_access(items, logins, send, MCP_SECONDS)
+        out["not_tested"].update(wrong)
+        return {**out, "requests_up_to": needed}
 
     def _check_method(self, item: Mapping[str, Any]) -> None:
         if item["method"] not in SAFE_METHODS and not self.config()["unsafe_methods"]:
             raise AuthzError(f"{item['method']} can change data: allow other methods in the Authorization settings first")
+
+    async def begin(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        return self.test_flow(event)  # async, so that the queue and its workers start on the engine's loop
 
     def test_flow(self, event: Mapping[str, Any]) -> dict[str, Any]:
         flow_id = event.get("flow_id")
@@ -358,7 +381,7 @@ class _Addon:
 def start(context: PluginContext) -> list[Any]:
     authz = Authz(context, shared_pacer(context))
     actions = context.actions
-    actions.register("authz-test", "Test authorization with Thornhook", authz.test_flow, locations=("history", "flow", "request"))
+    actions.register("authz-test", "Test authorization with Thornhook", authz.begin, locations=("history", "flow", "request"))
     actions.register("authz-state", "Authorization: settings", authz.state, locations=("plugin",))
     actions.register("authz-save", "Authorization: save settings", authz.save_config, locations=("plugin",))
     actions.register("authz-profile", "Authorization: profile values", authz.profile_values, locations=("plugin",))
@@ -375,9 +398,9 @@ def start(context: PluginContext) -> list[Any]:
         """Authorization test results, newest first; verdict filters to bypassed, enforced, unclear or error."""
         return authz.results({"verdict": verdict})
 
-    def authz_test(flow_id: str) -> dict[str, Any]:
+    async def authz_test(flow_id: str) -> dict[str, Any]:
         """Queue one captured request to be sent again with each authorization profile."""
-        result = authz.test_flow({"flow_id": flow_id})
+        result = await authz.begin({"flow_id": flow_id})
         return {"queued": result["queued"]}
 
     async def access_compare(flow_ids: list[str], accounts: dict[str, str] | None = None) -> dict[str, Any]:

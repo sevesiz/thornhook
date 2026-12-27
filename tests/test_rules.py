@@ -253,3 +253,17 @@ async def test_rules_in_the_real_host(host) -> None:
     assert len((await invoke("rules-save", text=text))["rules"]) == 4
     assert (await invoke("rules-view"))["text"] == text
     assert f"{PLUGIN_ID}.rules-request" in {c["id"] for c in host.registry.list()["active_scanners"]}
+
+
+@pytest.mark.asyncio
+async def test_agents_are_not_told_to_confirm_what_they_cannot() -> None:
+    from th_rules_backend import common_pace as pace
+
+    unsafe, _ = make(EXAMPLES, method="POST")
+    rule = next(r["id"] for r in unsafe.rules() if r["type"] == "input")
+    token = pace.BY_AGENT.set(True)
+    try:
+        with pytest.raises(rules_module.RulesError, match="agents do not try input rules on it; the person can"):
+            await unsafe.attempt({"rule": rule, "flow_id": "f"})
+    finally:
+        pace.BY_AGENT.reset(token)

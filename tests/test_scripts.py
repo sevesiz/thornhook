@@ -235,3 +235,53 @@ def test_endpoints_nobody_called_come_first(host) -> None:
     out = tool.handler.callback(host="app.test")
     assert out["never_requested"] == ["DELETE /api/jobs/:id", "/api/admin/${id}"]
     assert len(out["endpoints"]) == 5
+
+
+def _script(host_name: str, port: int, path: str, body: str, **more: Any) -> dict[str, Any]:
+    return {"url": f"http://{host_name}:{port}{path}", "scheme": "http", "host": host_name, "port": port, "path": path,
+            "response_headers": [["Content-Type", "application/javascript"]], "response_body": body, **more}
+
+
+def _tool(host, name: str) -> Any:
+    return next(i for k, i in host.registry._items["mcp_tools"].items() if k.endswith(name)).handler.callback
+
+
+def test_a_host_may_be_given_with_its_port_or_as_an_address(host) -> None:
+    host.enable(PLUGIN_ID)
+    check, tool = _passive(host), _tool(host, "scripts_host")
+    check(_script("app.test", 8080, "/a.js", 'fetch("/api/one")'))
+    for text in ("app.test:8080", "APP.test", "http://app.test:8080", "http://app.test:8080/jobs?x=1#y", "app.test/"):
+        assert tool(host=text)["host"] == "app.test:8080", text
+    check(_script("app.test", 9090, "/a.js", 'fetch("/api/two")'))
+    check(_script("other.test", 443, "/a.js", 'fetch("/api/three")'))
+    assert tool(host="app.test:8080")["never_requested"] == ["/api/one"]  # another application on the same machine
+    assert tool(host="app.test:9090")["never_requested"] == ["/api/two"]
+    assert tool(host="https://other.test:443/")["host"] == "other.test"
+    for text, listed in (("app.test", "app.test:8080, app.test:9090"), ("nowhere", "app.test:8080, app.test:9090, other.test"), ("other.test:8443", "other.test")):
+        with pytest.raises(Exception, match=f"no scripts captured for that host; there are some for {listed}$"):
+            tool(host=text)
+
+
+def test_the_end_of_a_large_script_is_read_too(host) -> None:
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    check, tool = _passive(host), _tool(host, "scripts_host")
+    body = 'fetch("/api/start");/*' + "x" * 1_200_000 + '*/fetch("/api/end");' + f"var k='{STRIPE}';"
+
+    def store(flow_id: str, path: str, text: str) -> None:
+        host.store.upsert(FlowRecord(id=flow_id, method="GET", scheme="http", host="app.test", port=80, path=path, started_at=1.0, status_code=200,
+                                     response_headers=[("Content-Type", "application/javascript")], response_body=text.encode()))
+
+    # In the history already: read in full at once, with its issues.
+    store("big", "/big.js", body)
+    assert "Stripe secret key in client-side code" in {i.title for i in check(_script("app.test", 80, "/big.js", body[:1024 * 1024], flow_id="big"))}
+    assert "/api/end" in tool(host="app.test")["endpoints"]
+    # Not there yet: said so, and read when the summary is opened.
+    late = body.replace("/api/end", "/api/late")
+    check(_script("app.test", 80, "/late.js", late[:1024 * 1024], flow_id="late"))
+    first = tool(host="app.test")
+    assert list(first["not_read_in_full"].values()) == ["late"] and "/api/late" not in first["endpoints"]
+    store("late", "/late.js", late)
+    second = tool(host="app.test")
+    assert "/api/late" in second["endpoints"] and "not_read_in_full" not in second

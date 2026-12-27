@@ -320,3 +320,47 @@ def test_requests_for_an_agent_are_counted_by_the_other_plugin() -> None:
         assert counted == [1, 1]
     finally:
         pace._peers().agent_gate = None
+
+
+@pytest.mark.asyncio
+async def test_testing_one_request_starts_the_queue_from_the_menu_and_the_tool(host) -> None:
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    host.store.upsert(FlowRecord(id="one", method="GET", scheme="http", host="127.0.0.1", port=9, path="/x", started_at=1.0, status_code=200,
+                                 request_headers=[("Cookie", "s=1")]))
+    out = await host.registry.invoke_action(f"{PLUGIN_ID}.authz-test", {"location": "history", "flow_id": "one"})
+    assert out["queued"] is True  # the first use, before any capture started the queue
+    tool = next(i for k, i in host.registry._items["mcp_tools"].items() if k.endswith("authz_test"))
+    assert (await tool.handler.callback(flow_id="one"))["queued"] is True
+
+
+@pytest.mark.asyncio
+async def test_one_wrong_id_does_not_stop_a_comparison() -> None:
+    from types import SimpleNamespace
+
+    from lanius_sdk import PluginApiError
+
+    good, other = "aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222"
+    stored = {good: {**_stored(), "flow_id": good}, other: {**_stored(), "flow_id": other, "path": "/other", "request_headers": [["Cookie", "s=bob"]]}}
+
+    def get(flow_id: str, **_: Any) -> Any:
+        if flow_id not in stored:
+            raise PluginApiError("HTTP exchange not found")
+        return stored[flow_id]
+
+    send, calls = server({"s=bob": (200, b"<h1>Account of alice</h1>")})
+    context = SimpleNamespace(flows=SimpleNamespace(get=get, page=lambda **_: {"items": list(stored.values()), "has_more": False}))
+    authz = authz_module.Authz(context, FREE, send)
+    typo = "aaaaaaaa-9999-4111-8111-111111111111"
+    out = await authz.compare([good, typo, "nonsense-id"], {"bob": other})
+    assert [r["flow_id"] for r in out["same_answer_for_others"]] == [good] and len(calls) == 2
+    assert f"did you mean {good} (GET /account)?" in out["not_tested"][typo]
+    assert out["not_tested"]["nonsense-id"] == "no captured request has the id nonsense-id"
+    with pytest.raises(authz_module.AuthzError, match="account bob: no captured request.*did you mean bbbbbbbb"):
+        await authz.compare([good], {"bob": "bbbbbbbb-0000"})
+    with pytest.raises(authz_module.AuthzError, match="did you mean"):
+        await authz.compare([typo], {})
+    stored[other]["flow_id"] = other
+    stored["aaaaaaaa-7777-4111-8111-111111111112"] = {**_stored(), "flow_id": "aaaaaaaa-7777-4111-8111-111111111112"}
+    assert "did you mean" not in (await authz.compare([good, "aaaaaaaa-0000"], {"bob": other}))["not_tested"]["aaaaaaaa-0000"]  # two are alike

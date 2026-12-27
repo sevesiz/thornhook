@@ -226,3 +226,35 @@ async def test_storage_and_mcp_in_the_real_host(host) -> None:
     made = await invoke("graphql-write", endpoint="https://a.test/graphql", kind="query", name="me")
     assert "resetToken" in made["query"]
     assert f"{PLUGIN_ID}.graphql_query" in {t["id"] for t in host.registry.list()["mcp_tools"]}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_schema_says_what_the_server_said() -> None:
+    graphql, _, _ = make()
+
+    async def send(*_a: Any) -> Any:
+        return 400, [], b'{"error": "unknown argument includeDeprecated"}', "f"
+
+    graphql.send = send
+    with pytest.raises(module.GraphqlError, match="status 400, it said .*unknown argument includeDeprecated"):
+        await graphql.introspect("f")
+
+
+def test_the_tools_offer_a_shorter_question_and_need_no_variables(host) -> None:
+    import inspect
+
+    host.enable("sevesiz.thornhook")
+    tools = {k.rsplit(".", 1)[1]: i.handler.callback for k, i in host.registry._items["mcp_tools"].items()}
+    assert inspect.signature(tools["graphql_query"]).parameters["variables"].default is None
+    from app.db.store import FlowRecord
+
+    host.store.upsert(FlowRecord(id="g", method="POST", scheme="http", host="127.0.0.1", port=9, path="/graphql", started_at=1.0, status_code=200))
+    graphql = tools["graphql_introspect"].__closure__
+    target = next(c.cell_contents for c in graphql if type(c.cell_contents).__name__ == "Graphql")
+
+    async def send(*_a: Any) -> Any:
+        return 400, [], b"no", "f"
+
+    target.send = send
+    with pytest.raises(Exception, match="try graphql_query with { __schema { types"):
+        asyncio.run(tools["graphql_introspect"]("g"))

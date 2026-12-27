@@ -44,6 +44,7 @@ from .checks_logic import (
     takes_a_file,
     with_path,
 )
+from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, shared_pacer
 from .common_replay import REFUSED, ended_login, replay_send, stored_request, with_cache_buster
 from .spec import ModuleSpec
@@ -335,25 +336,37 @@ class Checks:
         known = [c[0] for c in CATALOGUE]
         if not flow_ids or len(flow_ids) > MAX_AT_ONCE:
             raise ChecksError(f"give 1 to {MAX_AT_ONCE} flow_ids")
+        checks = [c if c in known else f"check-{c.replace('_', '-')}" for c in checks]
         if any(c not in known for c in checks):
             raise ChecksError(f"checks are {', '.join(known)}; leave the list empty for all")
         skipped: dict[str, str] = {}
         BY_AGENT.set(True)
         wanted = checks or known
         needed = dict.fromkeys(wanted, 0)
-        logins = 0  # each captured login is tried once first
+        each: dict[str, int] = {}  # with the one request that tries the captured login first
+        missing = []
         for flow_id in dict.fromkeys(flow_ids):
             try:
                 item = stored_request(self.context.flows.get(flow_id, in_scope_only=False), flow_id)
-            except PluginApiError:
-                continue  # reported below
-            if item["method"] in READ_METHODS:
-                logins += 1
-                for check, count in requests_needed(item, wanted).items():
-                    needed[check] += count
-        total = logins + sum(needed.values())
-        agent_room(total, f"By check: {', '.join(f'{c} {n}' for c, n in needed.items() if n)}. Give fewer flow_ids, one for each kind of endpoint, or fewer checks_to_run.")
-        for flow_id in dict.fromkeys(flow_ids):
+            except PluginApiError as exc:
+                if "not found" in str(exc):
+                    missing.append(flow_id)
+                else:
+                    skipped[flow_id] = str(exc)
+                continue
+            if item["method"] not in READ_METHODS:
+                skipped[flow_id] = f"{item['method']} can change data, so agents do not scan it; the person can, from the Thornhook tab"
+                continue
+            each[flow_id] = 1
+            for check, count in requests_needed(item, wanted).items():
+                needed[check] += count
+                each[flow_id] += count
+        if missing:
+            skipped.update(await asyncio.to_thread(unknown, self.context.flows, missing))
+        total = sum(each.values())
+        agent_room(total, f"By check: {', '.join(f'{c} {n}' for c, n in needed.items() if n)}. "
+                          f"By flow_id: {', '.join(f'{f} {n}' for f, n in each.items())}. Leave some out, or give fewer checks_to_run.")
+        for flow_id in each:
             try:
                 agent_limits(str(self.describe({"flow_id": flow_id})["url"]))
                 await self.begin({"flow_id": flow_id, "checks": checks or known})

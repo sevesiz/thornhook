@@ -40,6 +40,7 @@ MAX_SETTERS = 20
 _ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,60}$")
 _HEADER = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}$")
+_HOST = re.compile(r"^(?:[^\s:/?#@\[\]*]{1,253}|\[[0-9a-f:.]+\])(?::\d{1,5})?$|^[0-9a-f]*:[0-9a-f:.]*:[0-9a-f:.]*$")
 _TEMPLATE = re.compile(r"\{\{([A-Za-z0-9_.-]{1,60})\}\}")
 
 
@@ -55,12 +56,21 @@ def _regex(pattern: str, what: str) -> str:
     return pattern
 
 
+def _host(text: str) -> str:
+    """A host name, with a port when only that port is meant. Takes a pasted address too."""
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", text.strip().lower()).partition("/")[0]
+    host = host.removeprefix("*").lstrip(".")
+    if not _HOST.match(host):
+        raise RuleError(f"not a host: {text.strip()[:100]!r}; write app.example.com or app.example.com:8443")
+    return host
+
+
 def validate_rule(raw: Mapping[str, Any]) -> dict[str, Any]:
     rule_id = raw.get("id")
     if not isinstance(rule_id, str) or not _ID.match(rule_id):
         raise RuleError("rule id: lowercase letters, digits, - or _")
     name = str(raw.get("name") or rule_id).strip()[:80]
-    hosts = [str(h).strip().lower().lstrip(".") for h in raw.get("hosts") or [] if str(h).strip()]
+    hosts = [_host(str(h)) for h in raw.get("hosts") or [] if str(h).strip()]
     if not hosts:
         raise RuleError("a rule needs at least one host")
     tools = [t for t in raw.get("tools") or [] if t in TOOLS]
@@ -101,9 +111,17 @@ def validate_rule(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def covers(rule: Mapping[str, Any], host: str, tool: str | None = None) -> bool:
-    host = host.lower()
-    if not rule["enabled"] or not any(host == h or host.endswith("." + h) for h in rule["hosts"]):
+def _matches(entry: str, host: str, port: int | None) -> bool:
+    name, _, wanted = entry.rpartition(":") if re.search(r"(?:^[^:]*|\]):\d+$", entry) else (entry, "", "")
+    if wanted and int(wanted) != port:
+        return False
+    name = name.strip("[]")
+    return host == name or host.endswith("." + name)
+
+
+def covers(rule: Mapping[str, Any], host: str, tool: str | None = None, port: int | None = None) -> bool:
+    host = host.lower().strip("[]")
+    if not rule["enabled"] or not any(_matches(h, host, port) for h in rule["hosts"]):
         return False
     return tool is None or tool in rule["tools"]
 

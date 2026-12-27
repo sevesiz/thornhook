@@ -331,3 +331,43 @@ async def test_a_sweep_that_does_not_fit_sends_nothing() -> None:
         assert not sent and not checks.runs
     finally:
         pace._peers().agent_room = None
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_says_what_agents_cannot_scan_and_what_each_request_costs() -> None:
+    import weakref
+
+    from lanius_sdk import PluginApiError
+    from th_checks_backend import common_pace as pace
+
+    checks, _, sent = make(lambda *_: (200, [], FRONT))
+    stored = {"f1": checks.context.flows.get("f1", in_scope_only=False)}
+    stored["p1"] = {**stored["f1"], "method": "POST"}
+
+    def get(flow_id: str, **_: Any) -> Any:
+        if flow_id not in stored:
+            raise PluginApiError("HTTP exchange not found")
+        return stored[flow_id]
+
+    async def start(check_id: str, flow_id: str, **_: Any) -> dict[str, Any]:
+        checks.runs[(check_id, flow_id)].update(done=1)
+        return {"total": 1}
+
+    checks.context.flows = SimpleNamespace(get=get, page=lambda **_: {"items": [], "has_more": False})
+    checks.context.scanner = SimpleNamespace(start=start)
+    result = await checks.sweep(["f1", "p1", "gone"], ["cors", "header_injection"])
+    assert "the person can" in result["not_scanned"]["p1"] and "confirm" not in result["not_scanned"]["p1"]
+    assert "no captured request has the id gone" in result["not_scanned"]["gone"]
+    assert {r["check"] for r in checks.runs.values()} == {"check-cors", "check-header-injection"}
+
+    class Gate:
+        def left(self) -> int:
+            return 1
+
+    gate = Gate()
+    pace._peers().agent_room = weakref.WeakMethod(gate.left)
+    try:
+        with pytest.raises(pace.RateError, match=r"By flow_id: f1 \d+\."):
+            await checks.sweep(["f1", "p1"], [])
+    finally:
+        pace._peers().agent_room = None

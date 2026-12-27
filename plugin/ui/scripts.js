@@ -84,6 +84,8 @@ async function showHost(host) {
       mapsBlock(d.maps),
       domBlock(d.sinks, d.sources, d.listeners),
       endpointsBlock(d.endpoints),
+      ...(d.not_read_in_full ? [section('Only the first 1 MB was read', Object.keys(d.not_read_in_full).length,
+        table(['URL'], Object.keys(d.not_read_in_full).map((url) => [element('span', { className: 'mono snippet', textContent: url })])))] : []),
       section('Scripts', scripts.length, table(['URL', 'Bytes', 'Secrets', 'Endpoints', 'Sinks', 'Source map'], scripts)),
     );
   } catch (reason) {
