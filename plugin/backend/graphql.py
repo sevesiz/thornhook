@@ -64,7 +64,7 @@ def _unpack(text: str) -> dict[str, Any]:
 def _json(body: bytes) -> Any:
     try:
         return json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -224,7 +224,7 @@ class Graphql:
         if isinstance(variables, str):
             try:
                 variables = json.loads(variables)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise GraphqlError(f"the variables are not valid JSON: {exc}") from exc
         if not isinstance(variables, dict):
             raise GraphqlError("the variables must be a JSON object")

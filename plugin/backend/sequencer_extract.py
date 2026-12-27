@@ -59,13 +59,18 @@ def _cookies(snapshot: Mapping[str, Any]) -> Iterable[tuple[str, str]]:
             yield cookie.strip(), cookie_value.strip().strip('"')
 
 
-def _json_leaves(value: Any, path: str = "") -> Iterable[tuple[str, Any]]:
+MAX_DEPTH = 50  # no token is found deeper than this
+
+
+def _json_leaves(value: Any, path: str = "", depth: int = 0) -> Iterable[tuple[str, Any]]:
+    if depth > MAX_DEPTH:
+        return
     if isinstance(value, dict):
         for key, item in value.items():
-            yield from _json_leaves(item, f"{path}.{key}" if path else str(key))
+            yield from _json_leaves(item, f"{path}.{key}" if path else str(key), depth + 1)
     elif isinstance(value, list):
         for index, item in enumerate(value[:20]):
-            yield from _json_leaves(item, f"{path}[{index}]")
+            yield from _json_leaves(item, f"{path}[{index}]", depth + 1)
     else:
         yield path, value
 
@@ -109,7 +114,7 @@ def _form_fields(body: str) -> list[tuple[str, str]]:
 def _parsed_json(body: str) -> Any:
     try:
         return json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 

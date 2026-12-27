@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from lanius_sdk import PluginApiError
 
 from .common_replay import wire_headers
-from .race_engine import Answer, Prepared, Target, race
+from .race_engine import Answer, Prepared, RaceError, Target, race
 
 MAX_REQUESTS = 30
 TIMEOUT = 20.0
@@ -129,7 +129,20 @@ async def send_together(policies: Any, pacer: Any, items: list[dict[str, Any]]) 
     options = policies.options()
     proxy = upstream_proxy(options)
     flows = [policies.build(item) for item in items]
+    asked: list[Any] = []
+    try:
+        return await _send(policies, pacer, options, proxy, flows, asked)
+    except Exception as exc:
+        # They are in the history since they were asked about: end them there too.
+        for flow in asked:
+            if flow.response is None:
+                await policies.record(flow, Answer(error=str(exc) or type(exc).__name__), flow.request.http_version, time.time())
+        raise
+
+
+async def _send(policies: Any, pacer: Any, options: Any, proxy: Any, flows: list[Any], asked: list[Any]) -> tuple[str, list[tuple[str, Answer]]]:
     for flow in flows:
+        asked.append(flow)
         await policies.ask(flow)
     origins = {(f.request.scheme, f.request.host, f.request.port) for f in flows}
     if len(origins) != 1:
@@ -145,11 +158,15 @@ async def send_together(policies: Any, pacer: Any, items: list[dict[str, Any]]) 
         version, answers = await race(
             Target(host, port, tls, proxy, getattr(options, "connect_addr", None)), requests,
             tls_context(options) if tls else None, timeout=TIMEOUT)
-    finally:
+    except RaceError:
+        raise  # nothing was completed, so nothing is counted
+    except BaseException:
         pacer.burst(len(flows))
+        raise
+    pacer.burst(len(flows))
+    for answer in answers:
+        if answer.status in (429, 503):
+            pacer.refused(answer.status, answer.headers)
     for flow, answer in zip(flows, answers):
         await policies.record(flow, answer, version, released)
-    refused = next((a for a in answers if a.status == 429), None)
-    if refused is not None:
-        pacer.refused(429, refused.headers)
     return version, [(flow.id, answer) for flow, answer in zip(flows, answers)]

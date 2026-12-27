@@ -16,7 +16,8 @@ from typing import Any, Iterable, Mapping, Sequence
 SNIPPET = 48
 MAX_FINDINGS = 200
 MAX_ENDPOINTS = 3000
-_INLINE_SCRIPT = re.compile(r"<script\b[^>]{0,500}>(.{1,2000000}?)</script\s*>", re.I | re.S)
+_SCRIPT_START = re.compile(r"<script\b[^>]{0,500}>", re.I)
+_SCRIPT_END = re.compile(r"</script\s{0,50}>", re.I)
 _SOURCE_MAP_COMMENT = re.compile(r"[#@]\s?sourceMappingURL\s?=\s?([^\s'\"*]{1,2000})")
 
 # name, severity, confidence, pattern, note
@@ -114,7 +115,12 @@ def scripts_in(snapshot: Mapping[str, Any]) -> list[str]:
     if kind == "script":
         return [body]
     if kind == "html":
-        return [match.group(1) for match in _INLINE_SCRIPT.finditer(body) if match.group(1).strip()]
+        found, at = [], 0
+        while (start := _SCRIPT_START.search(body, at)) and (end := _SCRIPT_END.search(body, start.end())):
+            if body[start.end():end.start()].strip():
+                found.append(body[start.end():end.start()])
+            at = end.end()
+        return found
     return []
 
 
@@ -261,7 +267,7 @@ def source_map(text: str) -> dict[str, Any] | None:
     """Summary of a captured source map, or None if this is not one."""
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("version") != 3 or "mappings" not in data:
         return None

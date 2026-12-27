@@ -28,7 +28,7 @@ _HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encodi
 
 
 class RaceError(PluginApiError):
-    pass
+    """The race did not happen: no request was completed."""
 
 
 @dataclass(frozen=True)
@@ -197,7 +197,8 @@ async def _race_h2(reader: Any, writer: Any, requests: Sequence[Prepared], timeo
                     early = early[room:]
                 last.append((stream, final))
             # The last byte of every body needs window too, or it would wait for the server.
-            while conn.outbound_flow_control_window < len(last) and any(final for _, final in last):
+            while any(final for _, final in last) and (
+                    conn.outbound_flow_control_window < len(last) or any(final and conn.local_flow_control_window(s) < 1 for s, final in last)):
                 await pump()
             writer.write(conn.data_to_send())
             await writer.drain()

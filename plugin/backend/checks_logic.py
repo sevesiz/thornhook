@@ -7,7 +7,7 @@ import re
 from typing import Iterable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
-from .common_text import similarity
+from .common_text import COMPARE_LIMIT, similarity
 
 CANARY_DOMAIN = "thornhook.example"  # .example never resolves (RFC 2606)
 SAME_PAGE = 0.9
@@ -113,9 +113,17 @@ def with_path(url: str, path: str) -> str:
     return f"{parts.scheme}://{parts.netloc}{path}{query}"
 
 
+def login_form(body: bytes) -> bool:
+    """A page that asks to log in, and is not one seen by somebody who has."""
+    text = body[:COMPARE_LIMIT].decode("utf-8", "replace")
+    return (len(re.findall(r"""(?i)<input\b[^>]{0,500}\btype\s{0,3}=\s{0,3}["']?password""", text)) == 1
+            and re.search(r"(?i)log[\s_-]?in|log[\s_-]?on|sign[\s_-]?in|\ub85c\uadf8\uc778", text) is not None
+            and re.search(r"(?i)log[\s_-]?out|sign[\s_-]?out|\ub85c\uadf8\uc544\uc6c3", text) is None)
+
+
 def opened(status: int | None, body: bytes, refused: bytes, catch_all: Sequence[bytes]) -> bool:
     """A 2xx answer that is neither the refusal nor what the site answers for anything."""
-    if status is None or not 200 <= status < 300 or not body.strip():
+    if status is None or not 200 <= status < 300 or not body.strip() or login_form(body):
         return False
     return all(similarity(body, other) < SAME_PAGE for other in (refused, *catch_all) if other)
 

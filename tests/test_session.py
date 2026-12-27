@@ -430,3 +430,15 @@ def test_odd_cookie_dates_are_harmless(attribute: str) -> None:
     rules.learn(rule, state, [["Set-Cookie", f"sid=a; {attribute}"], ["Set-Cookie", "other=b"]], b"")
     assert state["jar"]["other"] == "b"
     assert ("sid" in state["jar"]) is not ("1970" in attribute or "0001" in attribute)
+
+
+@pytest.mark.parametrize("depth", [900, 990, 3000, 100_000])
+def test_deeply_nested_json_is_harmless(depth: int) -> None:
+    from th_session_backend import graphql_schema as schema, scripts_analysis as sa, sequencer_extract as extract
+
+    text = "[" * depth + "]" * depth
+    assert sa.source_map(text) is None and sa.source_map('{"version": 3, "x": ' + text + "}") is None
+    assert extract.candidates({"response_body": text}) == []
+    assert schema.is_graphql("POST", "/x", "", ('{"extensions": ' + text + "}").encode()) is False
+    rule = rules.validate_rule({"id": "a", "name": "A", "hosts": ["a.test"], "tools": ["replay"], "set": [{"kind": "json", "name": "csrf", "value": "v"}]})
+    rules.apply(rule, {}, "https://a.test/", [["Content-Type", "application/json"]], ('{"csrf": 1, "x": ' + text + "}").encode())

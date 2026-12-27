@@ -39,7 +39,7 @@ from .authz_compare import (
 from .common_access import compare_access, login_of, requests_needed
 from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, agent_limits, agent_room, shared_pacer
-from .common_replay import location_of, replay_send as common_send, stored_request
+from .common_replay import decompressed, location_of, replay_send as common_send, stored_request
 from .regex_guard import problem
 from .spec import ModuleSpec
 
@@ -192,7 +192,7 @@ class Authz:
         self.enqueue({
             "flow_id": flow.id, "method": request.method, "url": request.pretty_url, "headers": headers,
             "body": request.raw_content or b"", "http_version": request.http_version,
-            "status": flow.response.status_code, "response": flow.response.get_content(strict=False) or b"", "round": self.round,
+            "status": flow.response.status_code, "response": decompressed(flow.response.raw_content or b"", flow.response.headers.items(multi=True)), "round": self.round,
             "location": flow.response.headers.get("location", ""),
         })
 

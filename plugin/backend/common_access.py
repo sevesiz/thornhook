@@ -6,6 +6,7 @@ The same file in Thornhook and Thornhook AI. Sends GET and HEAD.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
@@ -14,6 +15,7 @@ from lanius_sdk import PluginApiError
 from .common_replay import CREDENTIALS
 from .common_text import similarity
 
+GRACE = 4.0  # s; for a request under way when the time is up
 SAME = 0.95  # share of the text that has to be equal
 METHODS = ("GET", "HEAD")
 NOTE = ("The same answer is only a lead: colleagues may share data by design, and some pages are public. "
@@ -76,8 +78,17 @@ async def compare_access(
             if login and sorted(str(h[1]) for h in login) == own:
                 accepted.add(name)
                 continue
+            late = time.monotonic() > end
             try:
-                status, body, new_id = await send(item, [*plain, *login], name)
+                if late:
+                    raise TimeoutError
+                status, body, new_id = await asyncio.wait_for(send(item, [*plain, *login], name), end + GRACE - time.monotonic())
+            except TimeoutError:
+                if late or time.monotonic() >= end + GRACE:
+                    out["not_finished"].append(flow_id)
+                else:
+                    out["not_tested"][flow_id] = f"{name}: no answer in time"
+                break
             except PluginApiError as exc:
                 return {**out, "stopped": str(exc), "not_finished": [i["flow_id"] for i in items[items.index(item):]], "note": NOTE}
             except Exception as exc:
@@ -99,7 +110,7 @@ async def compare_access(
             out["same_answer_for_others"].append({**row, "accounts": same})
         if other and "none" not in same:
             out["another_answer"].append({**row, "accounts": other})
-        if not same and not other and flow_id not in out["not_tested"]:
+        if not same and not other and flow_id not in out["not_tested"] and flow_id not in out["not_finished"]:
             out["refused_for_all"] += 1
     never = [name for name in accounts if name in refused and name not in accepted]
     if never:

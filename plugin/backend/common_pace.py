@@ -30,6 +30,7 @@ import random
 import sys
 import time
 import types
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping, TypeVar
 from weakref import WeakKeyDictionary, ref
@@ -112,11 +113,14 @@ class Throttled(RuntimeError):
 def retry_after(headers: Any) -> float | None:
     """Seconds from a Retry-After header, which holds seconds or a date."""
     value = next((str(v).strip() for k, v in headers or [] if str(k).lower() == "retry-after"), "")
-    if value.isdigit():
+    if value.isascii() and value.isdigit():
         return min(LONGEST_ASKED, float(value))
     try:
-        return min(LONGEST_ASKED, max(0.0, parsedate_to_datetime(value).timestamp() - time.time()))
-    except (TypeError, ValueError):
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:  # "-0000"; as local time, Windows cannot convert old dates
+            until = until.replace(tzinfo=timezone.utc)
+        return min(LONGEST_ASKED, max(0.0, until.timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -195,6 +199,8 @@ class Pacer:
 
     def refused(self, status: Any, headers: Any) -> bool:
         """Take note of an answer. True when the server was too busy for the request."""
+        if status is None:
+            return False  # no answer says nothing about how busy it is
         asked = retry_after(headers) if status in (429, 503) else None
         self._plain_503 = self._plain_503 + 1 if status == 503 else 0
         if status == 429 or (status == 503 and (asked is not None or self._plain_503 >= PLAIN_503)):
@@ -221,7 +227,7 @@ class Pacer:
         """Count requests that were sent together: what follows waits until the
         average is back within the rate."""
         rate = max(MIN_RATE, self._rate * self._slow)
-        self._last = time.monotonic() + (count - 1) / rate
+        self._last = max(self._last, time.monotonic()) + (count - 1) / rate
 
     def paused_for(self) -> float:
         return max(0.0, self._paused_until - time.monotonic())

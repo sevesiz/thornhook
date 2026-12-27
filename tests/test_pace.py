@@ -291,3 +291,27 @@ async def test_a_burst_is_paid_back(monkeypatch) -> None:
     before = clock.now
     await pacer.wait()
     assert clock.now - before == pytest.approx(4.0)  # 20 requests at 5 per second
+
+
+@pytest.mark.parametrize(("value", "expected"), [("²", None), ("Thu, 01 Jan 1970 00:00:00 -0000", 0.0), ("5", 5.0), ("9" * 400, 86400.0), ("", None)])
+def test_odd_retry_after_values(value: str, expected: float | None) -> None:
+    assert pace.retry_after([["Retry-After", value]]) == expected
+
+
+def test_no_answer_is_not_a_good_answer() -> None:
+    pacer = pace.Pacer(lambda: 10)
+    pacer.refused(429, [])
+    slow = pacer._slow
+    for _ in range(100):
+        assert not pacer.refused(None, [])
+    assert pacer._slow == slow and pacer._in_a_row == 1
+
+
+def test_bursts_that_overlap_add_up(monkeypatch) -> None:
+    clock = Clock(monkeypatch)
+    pacer = pace.Pacer(lambda: 5)
+    pacer._rate = 5
+    pacer._last = clock.now
+    pacer.burst(11)
+    pacer.burst(11)
+    assert pacer._last - clock.now == pytest.approx(4.0)

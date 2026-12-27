@@ -54,6 +54,7 @@ POINT_KINDS = ("query", "form", "json", "path")
 MAX_RUNS = 250
 MAX_AT_ONCE = 40  # requests one MCP call may scan
 MCP_WAIT = 20.0  # an MCP call has 30 s
+MCP_GRACE = 5.0  # for a login probe under way when the time is up
 
 Response = tuple[Any, list[list[str]], bytes, Any]
 
@@ -395,18 +396,23 @@ class Checks:
         agent_room(total, f"By check: {', '.join(f'{c} {n}' for c, n in needed.items() if n)}. "
                           f"By flow_id: {', '.join(f'{f} {n}' for f, n in each.items())}. Leave some out, or give fewer checks_to_run.")
         busy = ""
+        end = time.monotonic() + MCP_WAIT
         for flow_id in each:
+            if not busy and time.monotonic() > end:
+                busy = "no time left in this call; scan it with another one"
             if busy:
                 skipped[flow_id] = busy
                 continue
             try:
                 agent_limits(str(self.describe({"flow_id": flow_id})["url"]))
-                await self.begin({"flow_id": flow_id, "checks": checks or known})
+                await asyncio.wait_for(self.begin({"flow_id": flow_id, "checks": checks or known}), end + MCP_GRACE - time.monotonic())
+            except TimeoutError:
+                skipped[flow_id] = "no answer in time to the request that tries its login; scan it again later"
             except PluginApiError as exc:
                 skipped[flow_id] = str(exc)
             except Throttled as exc:  # what was started is still reported
                 skipped[flow_id] = busy = str(exc)
-        return {**await self.outcome(MCP_WAIT, set(flow_ids)), "not_scanned": skipped, "requests_up_to": total}
+        return {**await self.outcome(max(0.0, end - time.monotonic()), set(flow_ids)), "not_scanned": skipped, "requests_up_to": total}
 
     async def outcome(self, wait: float, flow_ids: set[str] | None = None) -> dict[str, Any]:
         def runs() -> list[dict[str, Any]]:

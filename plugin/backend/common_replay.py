@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+import zlib
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 TIMEOUT = 30.0
+MAX_BODY = 16 * 1024 * 1024  # of a body once decompressed: 16 MiB can unpack to 16 GiB
 
 
 def wire_headers(headers: Sequence[Sequence[str]], url: str) -> list[tuple[bytes, bytes]]:
@@ -61,7 +63,7 @@ async def replay_send(
     return (
         flow.response.status_code,
         [[k, v] for k, v in flow.response.headers.items(multi=True)],
-        flow.response.get_content(strict=False) or b"",
+        decompressed(flow.response.raw_content or b"", flow.response.headers.items(multi=True)),
         flow.id,
     )
 
@@ -106,16 +108,62 @@ def with_cache_buster(url: str, token: str) -> str:
     return urlunsplit(parts._replace(query=f"{query}thcb={token}"))
 
 
+def unpack(raw: bytes, encoding: str) -> bytes:
+    """Decompress at most MAX_BODY. ValueError when it cannot be done."""
+    if not raw:
+        return b""
+    if encoding == "br":
+        import brotli
+
+        decoder = brotli.Decompressor()
+        parts, size = [], 0
+        try:
+            part = decoder.process(raw, output_buffer_limit=MAX_BODY)
+            while part and size < MAX_BODY:
+                parts.append(part)
+                size += len(part)
+                part = decoder.process(b"", output_buffer_limit=max(1, MAX_BODY - size))
+        except brotli.error as exc:
+            raise ValueError(f"not a br body: {exc}") from exc
+        return b"".join(parts)[:MAX_BODY]
+    make: Callable[[], Any]
+    if encoding in ("gzip", "x-gzip"):
+        make, broken = lambda: zlib.decompressobj(31), zlib.error
+    elif encoding == "deflate":
+        # Meant to be zlib; some servers send it without the zlib header.
+        bare = (raw[0] & 15) != 8 or int.from_bytes(raw[:2], "big") % 31 != 0
+        make, broken = lambda: zlib.decompressobj(-15 if bare else 15), zlib.error
+    elif encoding == "zstd":
+        try:
+            from compression import zstd
+        except ImportError:
+            from backports import zstd
+        make, broken = zstd.ZstdDecompressor, zstd.ZstdError
+    else:
+        raise ValueError(f"unknown encoding {encoding}")
+    out = b""
+    try:
+        while raw and len(out) < MAX_BODY:  # a body can be several streams in a row
+            decoder = make()
+            part = decoder.decompress(raw, MAX_BODY - len(out))
+            out += part
+            if not decoder.eof:
+                break
+            raw = decoder.unused_data
+    except broken as exc:
+        if not out:
+            raise ValueError(f"not a {encoding} body: {exc}") from exc
+    return out
+
+
 def decompressed(raw: bytes, headers: Sequence[Sequence[str]]) -> bytes:
-    """A stored body without its Content-Encoding; as it is when that fails."""
+    """A body without its Content-Encoding, at most MAX_BODY of it; as it is when that fails."""
     encoding = next((str(v).strip().lower() for k, v in headers or [] if str(k).lower() == "content-encoding"), "")
     if not encoding or encoding == "identity":
         return raw
-    from mitmproxy.net import encoding as codecs
-
     try:
-        return codecs.decode(raw, encoding) or b""
-    except (ValueError, TypeError):
+        return unpack(raw, encoding)
+    except ValueError:
         return raw
 
 

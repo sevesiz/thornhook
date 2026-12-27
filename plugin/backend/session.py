@@ -21,7 +21,7 @@ from typing import Any, Mapping
 from lanius_sdk import PluginApiError, PluginContext
 
 from .common_pace import Pacer, shared_pacer
-from .common_replay import replay_send, stored_request
+from .common_replay import decompressed, replay_send, stored_request
 from .session_rules import RuleError, apply, covers, expired, learn, validate_rule
 from .spec import ModuleSpec
 
@@ -169,7 +169,7 @@ class Session:
             return
         request, response = flow.request, flow.response
         headers = [[k, v] for k, v in response.headers.items(multi=True)]
-        body = response.get_content(strict=False) or b""
+        body = decompressed(response.raw_content or b"", headers)
         for rule in self.rules():
             if not covers(rule, request.host, port=request.port):
                 continue

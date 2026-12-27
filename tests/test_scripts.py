@@ -327,3 +327,14 @@ def test_a_large_script_is_waited_for_until_it_is_in_the_history(host) -> None:
     issues = _passive(host)(_script("app.test", 80, "/soon.js", body[:1024 * 1024], flow_id="soon"))
     timer.join()
     assert "Stripe secret key in client-side code" in {i.title for i in issues}
+
+
+def _page(body: str) -> dict[str, Any]:
+    return {"response_headers": [["Content-Type", "text/html"]], "response_body": body}
+
+
+def test_a_page_of_unclosed_scripts_is_read_quickly() -> None:
+    started = time.perf_counter()
+    assert sa.scripts_in(_page("<script>" * 120_000)) == []
+    assert time.perf_counter() - started < 1
+    assert sa.scripts_in(_page("<script src=a.js></script><p>text</p><script>one()</script >\n<SCRIPT type=module>two()</SCRIPT><script>open")) == ["one()", "two()"]

@@ -33,13 +33,13 @@ from .scripts_analysis import (
     source_map,
     source_map_reference,
 )
+from .common_replay import unpack
 from .spec import ModuleSpec
 
 MAX_SCRIPTS_PER_HOST = 300
 MAX_SECRETS_PER_HOST = 200
 MAX_LISTENERS_PER_HOST = 100
 MAX_MAPS_PER_HOST = 100
-FULL_BODY_LIMIT = 16 * 1024 * 1024
 STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only, up to 128
 HOSTS_KEY = "scripts-hosts"
 PASSIVE_LIMIT = 1024 * 1024  # what Lanius hands to a passive check
@@ -106,11 +106,9 @@ def _decode_body(flow: Mapping[str, Any]) -> str:
         "",
     )
     if encoding and encoding != "identity":
-        from mitmproxy.net import encoding as codecs
-
         try:
-            raw = codecs.decode(raw, encoding)
-        except (ValueError, TypeError) as exc:
+            raw = unpack(raw, encoding)
+        except ValueError as exc:
             raise ScriptsError(f"cannot decode a {encoding} body: {exc}") from exc
     return raw.decode("utf-8", errors="replace")
 

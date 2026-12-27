@@ -48,12 +48,13 @@ def is_graphql(method: str, path: str, query: str, body: bytes) -> bool:
     """Whether a request looks like GraphQL, by what it carries or by its path."""
     try:
         data = json.loads(body) if body else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     first = data[0] if isinstance(data, list) and data else data
     if isinstance(first, dict) and isinstance(first.get("query"), str) and _DOCUMENT.match(first["query"]):
         return True
-    if isinstance(first, dict) and "persistedQuery" in str(first.get("extensions")):
+    extensions = first.get("extensions") if isinstance(first, dict) else None
+    if isinstance(extensions, (dict, str)) and "persistedQuery" in extensions:
         return True
     if re.match(r"\s*(?:\{|query\b|mutation\b)", (parse_qs(query).get("query") or [""])[0]):
         return True

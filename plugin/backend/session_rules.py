@@ -274,10 +274,12 @@ def apply(
         elif kind == "json" and "json" in content_type:
             try:
                 data = json.loads(body or b"null")
-            except ValueError:
-                continue
-            if isinstance(data, dict) and name in data:
+                if not isinstance(data, dict) or name not in data:
+                    continue
                 data[name] = value
                 body = json.dumps(data, separators=(",", ":")).encode()
+            except (ValueError, RecursionError):
+                continue
+            else:
                 changed.append(f"json {name}")
     return url, headers, body, changed

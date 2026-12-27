@@ -537,3 +537,22 @@ def test_empty_answers_and_an_account_called_none_are_not_compared() -> None:
     assert out["same_answer_without_login"] == [] and "no body" in out["not_tested"]["h"]
     with pytest.raises(PluginApiError, match="none"):
         asyncio.run(compare_access([item], {"none": [["Cookie", "s=bob"]]}, send, 5))
+
+
+def test_comparing_accounts_answers_within_its_time(monkeypatch) -> None:
+    import time
+
+    from th_authz_backend import common_access
+
+    monkeypatch.setattr(common_access, "GRACE", 0.2)
+    items = [{"flow_id": f, "method": "GET", "url": "http://a.test/x", "status": 200, "response": b"page", "headers": [["Cookie", "s=alice"]]} for f in "ab"]
+
+    async def send(_item: Any, _headers: Any, name: str) -> Any:
+        if name == "eve":
+            await asyncio.sleep(20)
+        return (200, b"page", "n") if name == "bob" else (401, b"", "n")
+
+    started = time.monotonic()
+    out = asyncio.run(common_access.compare_access(items, {"bob": [["Cookie", "s=bob"]], "eve": [["Cookie", "s=eve"]]}, send, 0.2))
+    assert time.monotonic() - started < 2
+    assert out["same_answer_for_others"][0]["accounts"] == {"bob": "n"} and out["not_finished"] == ["a", "b"]

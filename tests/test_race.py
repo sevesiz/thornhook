@@ -502,3 +502,66 @@ async def test_a_header_that_is_not_utf8_does_not_lose_the_race(certificate: str
             version, answers = await engine.race(engine.Target("localhost", port, True), requests, _client_context(certificate), timeout=5)
     assert version == "HTTP/2.0" and [a.error for a in answers] == [None] * 3
     assert dict(answers[0].headers)["x-name"] == "caf\xe9" and dict(answers[0].headers)["x-utf8"] == "한글"
+
+
+# --- what a race leaves behind -----------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_body_one_byte_over_the_window_is_sent(certificate: str) -> None:
+    shop, body = Shop(), b"x" * 20_001
+    async with h2_server(certificate, shop, window=20_000) as (port, _):
+        _, answers = await engine.race(engine.Target("localhost", port, True), _requests(2, body), _client_context(certificate), timeout=5)
+    assert [a.error for a in answers] == [None] * 2 and shop.bodies == [body] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_race_that_sent_nothing_is_not_charged_and_ends_in_the_history() -> None:
+    import time
+
+    from th_race_backend.common_pace import Pacer
+
+    server = await asyncio.start_server(lambda *_: None, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    server.close()
+    await server.wait_closed()
+    pacer = Pacer(lambda: 1)
+    races, seen, _ = make(port, count=20, pacer=pacer)
+    run = await _finish(races)
+    assert "cannot connect" in run["error"] and pacer._last <= time.monotonic()
+    assert seen.count("HttpErrorHook") == 20
+
+
+@pytest.mark.asyncio
+async def test_a_busy_server_slows_down_what_follows_a_race() -> None:
+    from th_race_backend.common_pace import Pacer
+
+    class Busy(Shop):
+        async def redeem(self, body: bytes) -> tuple[int, bytes]:
+            return 503, b"overloaded"
+
+    pacer = Pacer(lambda: 50)
+    async with h1_server(Busy()) as (port, _):
+        races, _, _ = make(port, count=5, pacer=pacer)
+        await _finish(races)
+    assert pacer.paused_for() > 0 and pacer._slow < 1
+
+
+@pytest.mark.asyncio
+async def test_sending_in_turn_survives_a_timeout_and_stops_for_a_long_pause() -> None:
+    from th_race_backend.common_pace import Pacer
+
+    answers: list[Any] = [TimeoutError(), (200, [], b"ok", "f"), (429, [["Retry-After", "3600"]], b"", "g")]
+
+    async def send(*_: Any) -> Any:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    races, _, _ = make(count=5, pacer=Pacer(lambda: 50))
+    races.send = send
+    await races.start({"confirmed": 5, "together": False})
+    await asyncio.wait_for(asyncio.gather(*races.context.running), 5)
+    run = races.runs[0]
+    assert [a["status"] for a in run["answers"]] == [None, 200, 429] and "no answer" in run["answers"][0]["error"]
+    assert "paused" in run["error"] and run["done"]

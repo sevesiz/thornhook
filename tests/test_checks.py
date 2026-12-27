@@ -482,3 +482,38 @@ async def test_a_busy_server_ends_a_sweep_with_what_was_done() -> None:
     checks.begin = begin
     out = await checks.sweep(["a", "b", "c"], [])
     assert begun == ["a", "b"] and "429" in out["not_scanned"]["b"] and "429" in out["not_scanned"]["c"]
+
+
+@pytest.mark.asyncio
+async def test_a_login_form_is_not_a_bypass() -> None:
+    form = b'<h1>Sign in</h1><form action="/session"><input name="user"><input type="password" name="p"><button>Go</button></form>'
+    inside = b'<h1>Users</h1><a href="/logout">Log out</a><form>New user <input name=login> <input type=password name=p></form>'
+    for real, expected in ((None, []), (ADMIN, ["//admin/panel"]), (inside, ["//admin/panel"])):
+        def server(path: str, _headers: dict[str, str]):
+            if path == "/admin/panel":
+                return 403, [], REFUSED
+            if real is not None and path == "//admin/panel":
+                return 200, [], real
+            return (200, [], form) if path.startswith("/admin/panel") or path.startswith("//") else (404, [], b"no such page")
+
+        checks, scan, _ = make(server, status=403)
+        assert [i.evidence.get("path") for i in await checks.access_bypass(scan)] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_answers_within_its_time(monkeypatch) -> None:
+    import asyncio
+    import time
+
+    monkeypatch.setattr(checks_module, "MCP_WAIT", 0.3)
+    monkeypatch.setattr(checks_module, "MCP_GRACE", 0.2)
+    checks, _, _ = make(lambda *_: (200, [], FRONT))
+
+    async def begin(_event: Any) -> Any:
+        await asyncio.sleep(20)
+
+    checks.begin = begin
+    started = time.monotonic()
+    out = await checks.sweep(["a", "b", "c"], [])
+    assert time.monotonic() - started < 2 and set(out["not_scanned"]) == {"a", "b", "c"}
+    assert "time" in out["not_scanned"]["c"]

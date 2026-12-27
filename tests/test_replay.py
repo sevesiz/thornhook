@@ -55,3 +55,45 @@ async def test_the_length_is_that_of_the_body(monkeypatch) -> None:
     for body, length in ((b"abc", "3"), (b"", "0")):
         flow = await _sent(monkeypatch, [["Host", "a.test"], ["Content-Length", "99"]], body, "POST")
         assert flow.request.headers.get_all("content-length") == [length]
+
+
+# --- bodies made to fill the memory ---------------------------------------------------------------------
+
+def _packed(kind: str, size: int) -> bytes:
+    import gzip
+    import zlib
+
+    import brotli
+
+    data = b"\0" * size
+    if kind == "gzip":
+        return gzip.compress(data)
+    if kind == "deflate":
+        return zlib.compress(data)
+    if kind == "raw deflate":
+        packer = zlib.compressobj(wbits=-15)
+        return packer.compress(data) + packer.flush()
+    if kind == "br":
+        return brotli.compress(data)
+    from mitmproxy.net import encoding
+
+    return encoding.encode(data, "zstd")
+
+
+@pytest.mark.parametrize("kind", ["gzip", "deflate", "raw deflate", "br", "zstd"])
+def test_a_compression_bomb_is_cut(kind: str, monkeypatch) -> None:
+    monkeypatch.setattr(replay, "MAX_BODY", 1_000_000)
+    header = [["Content-Encoding", kind.split()[-1]]]
+    assert replay.decompressed(_packed(kind, 5000), header) == b"\0" * 5000
+    assert len(replay.decompressed(_packed(kind, 60_000_000), header)) == 1_000_000
+
+
+def test_compressed_bodies_in_parts_and_broken_ones() -> None:
+    import gzip
+
+    header = [["Content-Encoding", "gzip"]]
+    assert replay.decompressed(gzip.compress(b"one ") + gzip.compress(b"two"), header) == b"one two"
+    assert replay.decompressed(b"not gzip", header) == b"not gzip"
+    assert replay.decompressed(b"plain", [["Content-Encoding", "identity"]]) == b"plain"
+    assert replay.decompressed(b"odd", [["Content-Encoding", "unknown"]]) == b"odd"
+    assert replay.decompressed(b"", header) == b""

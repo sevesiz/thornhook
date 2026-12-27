@@ -34,6 +34,7 @@ from .spec import ModuleSpec
 
 MAX_ENTRIES = 10
 MCP_WAIT = 25.0  # an MCP call has 30 s
+LONGEST_PAUSE = 60.0  # sending in turn waits for a pause up to this long
 AGENTS_KEY = "agents_may_race"
 AGENTS_SETTING = SettingDefinition(
     AGENTS_KEY, "AI agents may start races",
@@ -177,10 +178,17 @@ class Race:
                 return await self.send(item["method"], item["url"], item["headers"], item["body"], item["http_version"])
 
             # Not pacer.send: that repeats a refused request, and here every request counts.
+            if self.pacer.paused_for() > LONGEST_PAUSE:
+                raise RaceInputError(f"stopped after {len(run['answers'])}: sending is paused for another {self.pacer.paused_for():.0f} s, the server asked for less traffic")
             await self.pacer.wait()
-            status, headers, body, flow_id = await send()
+            error = None
+            try:
+                status, headers, body, flow_id = await send()
+            except (OSError, PluginApiError) as exc:  # OSError: also a timeout; the others still count
+                status, headers, body, flow_id = None, [], b"", None
+                error = str(exc) or "no answer in time"
             self.pacer.refused(status, headers)
-            run["answers"].append(self._answer(item, flow_id, status, headers, body, (time.monotonic() - started) * 1000, None))
+            run["answers"].append(self._answer(item, flow_id, status, headers, body, (time.monotonic() - started) * 1000, error))
 
     @staticmethod
     def _answer(item: Mapping[str, Any], flow_id: Any, status: Any, headers: Any, body: bytes, ms: Any, error: Any) -> dict[str, Any]:
