@@ -556,3 +556,14 @@ def test_comparing_accounts_answers_within_its_time(monkeypatch) -> None:
     out = asyncio.run(common_access.compare_access(items, {"bob": [["Cookie", "s=bob"]], "eve": [["Cookie", "s=eve"]]}, send, 0.2))
     assert time.monotonic() - started < 2
     assert out["same_answer_for_others"][0]["accounts"] == {"bob": "n"} and out["not_finished"] == ["a", "b"]
+
+
+def test_the_login_of_an_exchange_has_every_cookie_and_none_that_ended() -> None:
+    from th_authz_backend.common_access import login_of
+
+    flow = {"request_headers": [["cookie", "a=1; flag"], ["cookie", "sid=old; old=1"], ["cookie", "b=x=y; a=2"], ["Accept", "*/*"], ["Authorization", "Bearer t"]],
+            "response_headers": [["Set-Cookie", "sid=new; Path=/"], ["Set-Cookie", "old=; Max-Age=0"], ["Set-Cookie", "b=gone; Expires=Thu, 01 Jan 1970 00:00:00 -0000"],
+                                 ["Set-Cookie", "fresh=1"], ["Set-Cookie", "never=; Max-Age=0"]]}
+    assert login_of(flow) == [["Authorization", "Bearer t"], ["Cookie", "a=1; flag; sid=new; a=2; fresh=1"]]
+    assert login_of({"request_headers": [["cookie", "a=1"], ["cookie", "b=2"]]}) == [["Cookie", "a=1; b=2"]]
+    assert login_of({"request_headers": [["Cookie", "a=1"]], "response_headers": [["Set-Cookie", "a=; Max-Age=0"]]}) == []

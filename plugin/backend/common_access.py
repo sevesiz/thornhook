@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from lanius_sdk import PluginApiError
 
-from .common_replay import CREDENTIALS
+from .common_replay import CREDENTIALS, set_cookie
 from .common_text import similarity
 
 GRACE = 4.0  # s; for a request under way when the time is up
@@ -25,13 +25,15 @@ NOTE = ("The same answer is only a lead: colleagues may share data by design, an
 def login_of(flow: Mapping[str, Any]) -> list[list[str]]:
     """The credential headers of a captured exchange, with cookies its answer set."""
     headers = [[str(k), str(v)] for k, v in flow.get("request_headers") or [] if str(k).lower() in CREDENTIALS]
-    jar = [str(v).split(";", 1)[0] for k, v in flow.get("response_headers") or [] if str(k).lower() == "set-cookie"]
-    if jar:
-        old = next((h for h in headers if h[0].lower() == "cookie"), None)
-        pairs = dict(p.strip().split("=", 1) for p in (old[1].split(";") if old else []) if "=" in p)
-        pairs.update(p.split("=", 1) for p in jar if "=" in p)
-        headers = [h for h in headers if h[0].lower() != "cookie"] + [["Cookie", "; ".join(f"{k}={v}" for k, v in pairs.items())]]
-    return headers
+    # HTTP/2 may send the cookies in several headers.
+    pairs = [p.strip() for h in headers if h[0].lower() == "cookie" for p in h[1].split(";") if p.strip()]
+    answered = [set_cookie(str(v)) for k, v in flow.get("response_headers") or [] if str(k).lower() == "set-cookie"]
+    for name, value, ended in filter(None, answered):
+        at = next((i for i, p in enumerate(pairs) if p.partition("=")[0] == name), len(pairs))
+        pairs = [p for p in pairs if p.partition("=")[0] != name]
+        if not ended:
+            pairs.insert(at, f"{name}={value}")
+    return [h for h in headers if h[0].lower() != "cookie"] + ([["Cookie", "; ".join(pairs)]] if pairs else [])
 
 
 def _own(item: Mapping[str, Any]) -> list[str]:

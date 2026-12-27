@@ -491,3 +491,14 @@ async def test_a_login_without_an_answer_is_given_up_in_time(monkeypatch) -> Non
     with pytest.raises(session_module.SessionError, match="login failed: no answer in time"):
         await asyncio.wait_for(session.login({"rule": "app"}), 2)
     assert "no answer in time" in session.view({})["events"][0]["message"]
+
+
+def test_an_extracted_value_cannot_start_another_header() -> None:
+    raw = {"id": "a", "name": "A", "hosts": ["a.test"], "tools": ["replay"], "extract": [{"name": "t", "pattern": r"<b>([^<]*)</b>"}],
+           "set": [{"kind": "header", "name": "X-T", "value": "v {{t}}"}, {"kind": "form", "name": "t", "value": "{{t}}"}]}
+    rule, form = rules.validate_rule(raw), ["Content-Type", "application/x-www-form-urlencoded"]
+    for page, header, body in ((b"<b>\r\n  tok \n</b>", "v tok", b"t=%0D%0A++tok+%0A"), (b"<b>a\r\nEvil: 1</b>", None, b"t=a%0D%0AEvil%3A+1"), (b"<b>a\0b</b>", None, b"t=a%00b")):
+        state: dict[str, Any] = {}
+        rules.learn(rule, state, [], page)
+        _, headers, sent, _ = rules.apply(rule, state, "https://a.test/", [form], b"t=1")
+        assert dict(map(tuple, headers)).get("X-T") == header and sent == body

@@ -46,6 +46,9 @@ _GENERIC_SECRET = re.compile(
 _LOGIN_PAIR = re.compile(
     r"""(?i)\b\w{0,30}(?:user(?:_?name)?|e_?mail|login)["']?\s{0,3}[:=]\s{0,3}(["'`])([^"'`\s]{3,100})\1\s{0,3}[,;]"""
     r"""\s{0,9}(?:(?:var|let|const|this\.)\s{0,3})?["']?\w{0,30}(?:password|passwd|pwd)["']?\s{0,3}[:=]\s{0,3}(["'`])([^"'`\s]{6,100})\3""")
+_KEY_BODY = re.compile(r"[A-Za-z0-9+/=\\\s]{16,8000}")  # what follows the first line of a private key, "\n" written out or not
+_QUERY_SECRET = re.compile(r"""(?i)[?&][\w.-]{0,40}(?:key|token|secret|passw(?:or)?d|signature|sig)=([^&#\s"'`{}$<>]{8,})""")
+MAX_MASKED = 1000
 _PLACEHOLDER = re.compile(r"(?i)^(?:x+|\*+|your|example|changeme|placeholder|undefined|null|true|false|test|sample|<|\$\{|\{\{|%s)")
 
 _ENDPOINT = re.compile(
@@ -90,15 +93,32 @@ LIBRARIES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
 _LODASH_VERSION = re.compile(r"""\bVERSION\s{0,3}=\s{0,3}["'](4\.\d+\.\d+)["']""")
 
 
-def _snippet(text: str, start: int, end: int) -> str:
-    left = max(0, start - SNIPPET)
-    return re.sub(r"\s+", " ", text[left:end + SNIPPET])
-
-
 def mask(value: str) -> str:
     if len(value) <= 12:
         return value[:2] + "..." + value[-2:]
     return value[:6] + "..." + value[-4:]
+
+
+class Hidden:
+    """A text whose secrets are blanked in every part of it that is shown."""
+
+    def __init__(self, text: str, secrets: Iterable[str] = ()) -> None:
+        self.text = text
+        # Longest first, so a value inside another is masked as part of the longer one.
+        self.secrets = sorted(secrets, key=len, reverse=True)
+        self.margin = len(self.secrets[0]) if self.secrets else 0
+
+    def part(self, start: int, end: int) -> str:
+        left = max(0, start - self.margin)  # a secret may begin before the part, or go on after it
+        around = self.text[left:end + self.margin]
+        for value in self.secrets:
+            if value in around:
+                head, tail = (2, 2) if len(value) <= 12 else (6, 4)
+                around = around.replace(value, value[:head] + "\0" * (len(value) - head - tail) + value[-tail:])
+        return re.sub("\0+", "...", around[start - left:end - left])
+
+    def snippet(self, start: int, end: int) -> str:
+        return re.sub(r"\s+", " ", self.part(max(0, start - SNIPPET), end + SNIPPET))
 
 
 def entropy(value: str) -> float:
@@ -138,14 +158,17 @@ def content_kind(snapshot: Mapping[str, Any]) -> str | None:
     return None
 
 
-def find_secrets(text: str) -> list[dict[str, Any]]:
-    """Credentials in the text. Values are masked everywhere, snippets included;
+def find_secrets(text: str) -> tuple[list[dict[str, Any]], Hidden]:
+    """Credentials in the text, and the text with them hidden: what else is shown of
+    it has to come from that. Values are masked everywhere, snippets included;
     the fingerprint is a hash, so nothing returned holds a secret in full."""
     found: list[tuple[dict[str, Any], int, int]] = []
     raw: dict[str, None] = {}
 
     def add(kind: str, severity: str, confidence: str, note: str, value: str, start: int, end: int) -> None:
         raw.setdefault(value, None)
+        if len(found) >= MAX_FINDINGS:
+            return  # still masked
         found.append(({
             "kind": kind, "severity": severity, "confidence": confidence, "value": mask(value),
             "fingerprint": hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()[:32], "note": note,
@@ -153,11 +176,13 @@ def find_secrets(text: str) -> list[dict[str, Any]]:
 
     for name, severity, confidence, pattern, note in SECRET_PATTERNS:
         for match in pattern.finditer(text):
-            if match.group(0) not in raw and len(found) < MAX_FINDINGS:
+            if match.group(0) not in raw and len(raw) < MAX_MASKED:
                 add(name, severity, confidence, note, match.group(0), match.start(), match.end())
+            if name == "Private key" and (key := _KEY_BODY.match(text, match.end())):
+                raw.setdefault(key.group(0), None)
     for match in _GENERIC_SECRET.finditer(text):
         value = match.group(2)
-        if len(found) >= MAX_FINDINGS:
+        if len(raw) >= MAX_MASKED:
             break
         if value in raw or _PLACEHOLDER.match(value) or entropy(value) < 3.5:
             continue
@@ -165,7 +190,7 @@ def find_secrets(text: str) -> list[dict[str, Any]]:
             "Matched by name and randomness; confirm it is a real credential.", value, match.start(), match.end())
     for match in _LOGIN_PAIR.finditer(text):
         user, value = match.group(2), match.group(4)
-        if len(found) >= MAX_FINDINGS:
+        if len(raw) >= MAX_MASKED:
             break
         # Labels and translations: email:"Email",password:"Password".
         real = re.fullmatch(r"[^@]+@[^@]+\.[a-z]{2,}", user, re.I) or (re.search(r"\d", value) and re.search(r"[A-Za-z]", value))
@@ -173,17 +198,17 @@ def find_secrets(text: str) -> list[dict[str, Any]]:
             continue
         add("Hard-coded login", "medium", "tentative", f"A password next to the user name {user}. Check that the login works and what it may do.",
             value, match.start(4), match.end(4))
-    # Longest first, so a value inside another is masked as part of the longer one.
-    values = sorted(raw, key=len, reverse=True)
+    for match in _QUERY_SECRET.finditer(text):  # no finding of its own, but not shown either
+        if len(raw) < MAX_MASKED and re.search(r"\d", match.group(1)) and not _PLACEHOLDER.match(match.group(1)):
+            raw.setdefault(match.group(1), None)
+    hidden = Hidden(text, raw)
     for finding, start, end in found:
-        snippet = _snippet(text, start, end)
-        for value in values:
-            snippet = snippet.replace(value, mask(value))
-        finding["snippet"] = snippet
-    return [finding for finding, _, _ in found]
+        finding["snippet"] = hidden.snippet(start, end)
+    return [finding for finding, _, _ in found], hidden
 
 
-def find_endpoints(text: str) -> list[str]:
+def find_endpoints(text: str, hidden: Hidden) -> list[str]:
+    """hidden: as find_secrets returned it."""
     found: dict[str, None] = {}
     for match in _ENDPOINT.finditer(text):
         # A route table writes "GET /api/users/:id": the method is worth keeping.
@@ -193,18 +218,19 @@ def find_endpoints(text: str) -> list[str]:
             continue
         if value.startswith("//") and "." not in value[2:].split("/", 1)[0]:
             continue
+        value = hidden.part(match.end(1) - len(value), match.end(1))
         found.setdefault(f"{method} {value}" if method else value, None)
         if len(found) >= MAX_ENDPOINTS:
             break
     return list(found)
 
 
-def find_sinks(text: str) -> dict[str, Any]:
+def find_sinks(text: str, hidden: Hidden) -> dict[str, Any]:
     sinks = {}
     for name, pattern in SINKS:
         matches = list(pattern.finditer(text))
         if matches:
-            sinks[name] = {"count": len(matches), "examples": [_snippet(text, m.start(), m.end()) for m in matches[:3]]}
+            sinks[name] = {"count": len(matches), "examples": [hidden.snippet(m.start(), m.end()) for m in matches[:3]]}
     sources = {name: len(pattern.findall(text)) for name, pattern in SOURCES}
     listeners = []
     starts = [match for match in _MESSAGE_LISTENER.finditer(text)]
@@ -214,7 +240,7 @@ def find_sinks(text: str) -> dict[str, Any]:
         handler = text[match.end():min(match.end() + 600, stop)]
         listeners.append({
             "checks_origin": bool(re.search(r"\borigin\b", handler)),
-            "snippet": _snippet(text, match.start(), match.end()),
+            "snippet": hidden.snippet(match.start(), match.end()),
         })
     return {
         "sinks": sinks,
@@ -274,23 +300,25 @@ def source_map(text: str) -> dict[str, Any] | None:
     sources = [str(s) for s in data.get("sources") or []]
     contents = [c for c in data.get("sourcesContent") or [] if isinstance(c, str)]
     joined = "\n".join(contents)
+    secrets, hidden = find_secrets(joined)
     return {
         "sources": len(sources),
         "sample_sources": [s for s in sources if "node_modules" not in s][:30],
         "has_contents": bool(contents),
         "content_bytes": len(joined),
-        "secrets": find_secrets(joined) if joined else [],
-        "endpoints": find_endpoints(joined)[:500] if joined else [],
+        "secrets": secrets,
+        "endpoints": find_endpoints(joined, hidden)[:500],
     }
 
 
 def analyze_text(text: str, database: Mapping[str, Any]) -> dict[str, Any]:
     libraries = find_libraries(text)
+    secrets, hidden = find_secrets(text)
     return {
         "bytes": len(text),
-        "secrets": find_secrets(text),
-        "endpoints": find_endpoints(text),
-        "dom": find_sinks(text),
+        "secrets": secrets,
+        "endpoints": find_endpoints(text, hidden),
+        "dom": find_sinks(text, hidden),
         "libraries": libraries,
         "advisories": advisories(libraries, database),
         "source_map": source_map_reference(text),

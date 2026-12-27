@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 import zlib
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
@@ -76,6 +79,32 @@ async def replay_send(
         decompressed(flow.response.raw_content or b"", flow.response.headers.items(multi=True)),
         flow.id,
     )
+
+
+def set_cookie(header: str) -> tuple[str, str, bool] | None:
+    """(name, value, expired) from one Set-Cookie header."""
+    pair, _, attributes = header.partition(";")
+    if "=" not in pair:
+        return None
+    name, _, value = pair.partition("=")
+    name, value = name.strip(), value.strip()
+    if not name:
+        return None
+    expired = False
+    for attribute in attributes.split(";"):
+        key, _, setting = attribute.strip().partition("=")
+        key = key.lower()
+        if key == "max-age" and re.fullmatch(r"-[0-9]+|0+", setting.strip()):
+            expired = True
+        elif key == "expires":
+            try:
+                until = parsedate_to_datetime(setting.strip())
+                if until.tzinfo is None:  # "-0000"; as local time, Windows cannot convert old dates
+                    until = until.replace(tzinfo=timezone.utc)
+                expired = expired or until.timestamp() < time.time()
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return name, value, expired
 
 
 CREDENTIALS = ("cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token")

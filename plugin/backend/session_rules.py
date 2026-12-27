@@ -26,14 +26,12 @@ from __future__ import annotations
 
 import json
 import re
-import time
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote_plus, unquote_plus
 
 from lanius_sdk import PluginApiError
 
+from .common_replay import set_cookie
 from .regex_guard import problem
 
 TOOLS = ("proxy", "replay", "fuzzer")
@@ -134,32 +132,6 @@ def covers(rule: Mapping[str, Any], host: str, tool: str | None = None, port: in
 
 # --- learning from responses ---------------------------------------------------------
 
-def _cookie(set_cookie: str) -> tuple[str, str, bool] | None:
-    """(name, value, expired) from one Set-Cookie header."""
-    pair, _, attributes = set_cookie.partition(";")
-    if "=" not in pair:
-        return None
-    name, _, value = pair.partition("=")
-    name, value = name.strip(), value.strip()
-    if not name:
-        return None
-    expired = False
-    for attribute in attributes.split(";"):
-        key, _, setting = attribute.strip().partition("=")
-        key = key.lower()
-        if key == "max-age" and re.fullmatch(r"-[0-9]+|0+", setting.strip()):
-            expired = True
-        elif key == "expires":
-            try:
-                until = parsedate_to_datetime(setting.strip())
-                if until.tzinfo is None:  # "-0000"; as local time, Windows cannot convert old dates
-                    until = until.replace(tzinfo=timezone.utc)
-                expired = expired or until.timestamp() < time.time()
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return name, value, expired
-
-
 def learn(rule: Mapping[str, Any], state: dict[str, Any], headers: Sequence[Sequence[str]], body: bytes) -> list[str]:
     """Update the rule's jar and values from one response. Returns what changed."""
     changed = []
@@ -169,7 +141,7 @@ def learn(rule: Mapping[str, Any], state: dict[str, Any], headers: Sequence[Sequ
         for name, value in headers:
             if str(name).lower() != "set-cookie":
                 continue
-            parsed = _cookie(str(value))
+            parsed = set_cookie(str(value))
             if parsed is None:
                 continue
             cookie, cookie_value, expired = parsed
@@ -299,6 +271,9 @@ def apply(
             continue
         kind, name = setter["kind"], setter["name"]
         if kind == "header":
+            value = render(setter["value"], {k: v.strip() for k, v in values.items()}) or ""
+            if re.search(r"[\r\n\0]", value):
+                continue  # it would end the header and start another
             headers = [h for h in headers if h[0].lower() != name.lower()] + [[name, value]]
             changed.append(f"header {name}")
         elif kind == "query":
