@@ -1,23 +1,98 @@
 # Thornhook
 
-An unofficial testing toolkit for [Lanius](https://github.com/mirusu400/Lanius), installed as one Lanius plugin. Not affiliated with or endorsed by the Lanius project.
+An unofficial web security testing toolkit for [Lanius](https://github.com/mirusu400/Lanius), installed as one Lanius plugin. Not affiliated with or endorsed by the Lanius project.
 
-Status: early development, private.
+Status: beta (0.1). Rules, settings and tool names may still change.
 
-## What it is
+**Test only systems you own or have written permission to test.** Several features send many requests, or requests as another user. Read the rules of the engagement first, and set the request rate to what they allow.
 
-One package with feature modules that can be switched on and off in the plugin's settings. The plan is in the design notes kept outside this repository. Planned first modules: authorization testing across user profiles, session handling rules, token randomness analysis, and analysis of captured scripts and source maps.
+## What it does
 
-The plugin uses only the public `lanius_sdk` and mitmproxy APIs. It contains no Lanius code and makes no network connections of its own except to the target for a race, after Lanius's own hooks have allowed it. An agent can start a race only if the user allowed that in the Race panel; requests to a target are sent only when the user, or an agent the user connected over MCP, starts them, through Lanius's own Replay and scope path.
+| Tab | For |
+| --- | --- |
+| Authorization | Sends requests again as other users, or with no login, and flags access that is not refused. |
+| Session | Keeps Replay and Fuzzer requests logged in: cookies, tokens from responses, automatic login. |
+| Checks | CORS trust, Host header override, 401/403 bypass, path traversal, response header injection. |
+| Rules | Your own passive and active checks, written as short YAML texts. |
+| Race | Sends up to 30 requests so that they complete at the same moment, and compares with sending them in turn. |
+| GraphQL | Loads schemas, writes and sends operations from them, checks the endpoint. |
+| Sequencer | Tests how random session and other tokens are. |
+| Scripts | Endpoints, secrets, DOM sinks, vulnerable libraries and source maps in captured JavaScript. |
 
-## Layout
+Each one can be switched off in the plugin's settings. Reload the plugin after a change.
 
+## Install
+
+Needs Lanius with plugin SDK 1.8 or a later 1.x. Tested on Windows only so far.
+
+1. Build the package with Python: `python tools/build.py`. It is written to `dist/`.
+2. In Lanius, open Plugins and choose "Install package".
+3. Enable Thornhook. Its tab appears next to the others.
+
+Like every Lanius plugin with a backend, Thornhook runs inside the engine with your user's rights. Read the code or trust its source before you install it.
+
+## First steps
+
+1. Set the scope in Lanius, and the request rate at the top of the Thornhook tab. The default is 5 requests per second.
+2. Browse the target through Lanius, logged in.
+3. Right-click a request in HTTP history and pick a Thornhook action, for example "Scan with Thornhook checks".
+
+Findings of the checks and rules are recorded in Lanius's Issues tab.
+
+### Authorization
+
+Add a profile for each user to compare with: the headers to set, such as another user's `Cookie`, and the ones to remove. List the hosts, start it, and browse as the user with more rights. Only GET, HEAD and OPTIONS are sent again unless you allow the others, because repeating a POST can change data.
+
+"Bypassed" means the same status and nearly the same response. Public pages match too, so look before you report.
+
+### Session
+
+A rule learns cookies and values from responses to its hosts and writes them into requests just before they leave. When a response says the session has ended, it sends the login request you picked again. "Example" fills in a starting point.
+
+### Rules
+
+```yaml
+id: exposed-git
+name: Git repository exposed
+severity: high
+type: request
+send:
+  - path: /.git/HEAD
+match:
+  status: 200
+  body: '^ref: refs/'
 ```
-plugin/                 the package: plugin.json, backend/, ui/, resources/
-plugin/backend/modules/ one folder per feature module
-tools/build.py          integrity, deterministic .lanius-plugin archive, optional Ed25519 signature
-tests/                  run against a real Lanius engine checkout
-```
+
+`type: passive` reads captured responses and sends nothing, `type: request` sends variations of a request, and `type: input` puts payloads into every input. "Examples" shows one of each. Rules are shared by all your projects.
+
+### Race
+
+For limits that are checked and then used up: a coupon, a balance, one vote per user. Send the group in turn first to see the normal result, then at once. More successes than the limit allows is a race condition. **It may really spend, order or vote.**
+
+### GraphQL
+
+Load the schema by introspection, or paste one. Pick an operation to have it written with sample variables. Mutations ask before they are sent.
+
+## Request rate
+
+One limit covers everything Thornhook sends in a project, all tabs together. Lanius's own Replay, Fuzzer and browser traffic is not counted. Jitter lengthens the gaps by a random amount and never shortens them, so the limit still holds. When a server answers 429, or 503 with signs of overload, Thornhook pauses and continues more slowly.
+
+A race goes over the limit for one moment, on purpose. It is counted afterwards, so the average still holds.
+
+## AI agents
+
+An agent connected to Lanius over MCP can use Thornhook's tools too.
+
+- It cannot start a race unless you allow that in the Race tab, and it cannot send GraphQL mutations with Thornhook's tools.
+- What it reads goes to its model provider. That includes parts of captured responses, and raw tokens from the Sequencer. Secrets found in scripts are masked. Check that the program or client allows this.
+- Lanius has MCP tools of its own that send requests. Thornhook does not limit those.
+
+## Limits
+
+- A finding is a reason to look, not proof. A clean result does not mean there is no vulnerability.
+- Scripts and pages are reviewed as they are captured, the first 1 MiB of each. Scripts that are larger are reviewed in full afterwards. "Review script in Thornhook" does it at once.
+- Requests go through Lanius's scope check and appear in HTTP history. Races use a connection of their own, after the same checks have allowed them.
+- Thornhook sends no telemetry and contacts nobody but the targets you test.
 
 ## Development
 
@@ -27,12 +102,22 @@ Tests need a Lanius engine checkout and its virtual environment (pytest, pytest-
 LANIUS_ENGINE=../Lanius/engine ../Lanius/engine/.venv/Scripts/python -m pytest
 ```
 
-Build:
+The UI tests also need Node.js and the packages in the checkout's `ui/node_modules`.
 
 ```
 python tools/build.py                                   # dist/sevesiz.thornhook-<version>.lanius-plugin
 python tools/build.py --sign key.pem --key-id <id>      # signed
-python tools/build.py --write-integrity                 # refresh plugin/plugin.json hashes
+python tools/build.py --write-integrity                 # refresh plugin/plugin.json hashes after a change
 ```
 
-For a live loop, start the Lanius engine with `LANIUS_PLUGIN_DEV_MODE=1` and install the `plugin/` directory from the Plugins screen; it is linked, not copied, and reloads pick up changes.
+For a live loop, start the Lanius engine with `LANIUS_PLUGIN_DEV_MODE=1` and add the `plugin/` directory from the Plugins screen. It is linked, not copied, and reloads pick up changes.
+
+```
+plugin/backend/   the engine side, a file or two per tab; common_*.py is shared with Thornhook AI
+plugin/ui/        the Thornhook tab
+plugin/resources/ example rules and the list of vulnerable libraries
+tools/build.py    integrity, deterministic package, optional Ed25519 signature
+tests/            run against a real Lanius engine
+```
+
+The plugin uses only the public `lanius_sdk` and mitmproxy APIs, and contains no Lanius code.
