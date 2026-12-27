@@ -7,6 +7,7 @@ import base64
 import importlib.util
 import json
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -258,3 +259,17 @@ def test_the_tools_offer_a_shorter_question_and_need_no_variables(host) -> None:
     target.send = send
     with pytest.raises(Exception, match="try graphql_query with { __schema { types"):
         asyncio.run(tools["graphql_introspect"]("g"))
+
+
+def test_mutations_do_not_hide_behind_comments_or_block_strings() -> None:
+    assert gs.changes_data("# note\rmutation { logout }")
+    assert gs.changes_data('{a(t:"""x \\""" y""")} mutation{b(t:"z")}')
+    assert not gs.changes_data('{a(t:"""x \\""" mutation y""")}')
+
+
+def test_recognizing_a_request_takes_no_time() -> None:
+    start = time.monotonic()
+    assert not gs.is_graphql("POST", "/x", "", json.dumps({"query": "#" * 24 + " x"}).encode())
+    assert not gs.is_graphql("POST", "/x", "", json.dumps({"query": "# \n" * 20_000 + "x"}).encode())
+    assert time.monotonic() - start < 0.5
+    assert gs.is_graphql("POST", "/x", "", json.dumps({"query": "## a\r\n#b\n\n  mutation { x }"}).encode())

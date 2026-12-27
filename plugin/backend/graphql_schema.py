@@ -22,7 +22,11 @@ MAX_DEPTH = 5
 MAX_FIELDS = 300
 _LEAVES = ("SCALAR", "ENUM")
 _SENSITIVE = re.compile(r"(?i)passw|secret|token|api_?key|private|internal|admin|role|permission|ssn|credit|card|iban|salary|debug|impersonat|otp|2fa|mfa")
-_STRINGS = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*')
+# As the GraphQL specification reads them: \""" does not end a block string,
+# and a carriage return alone ends a line.
+_STRINGS = re.compile(r'"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\\n\r])*"|#[^\n\r]*')
+# Each character can be read in one way only, or a row of # takes forever.
+_DOCUMENT = re.compile(r"(?:[\s,\ufeff]|#[^\n\r]*(?:[\n\r]|$))*(?:\{|query\b|mutation\b|subscription\b|fragment\b)")
 
 _TYPE_REF = "kind name" + " ofType{kind name" * 7 + "}" * 7
 INTROSPECTION = (
@@ -47,7 +51,7 @@ def is_graphql(method: str, path: str, query: str, body: bytes) -> bool:
     except ValueError:
         data = None
     first = data[0] if isinstance(data, list) and data else data
-    if isinstance(first, dict) and isinstance(first.get("query"), str) and re.match(r"\s*(?:#[^\n]*\s*)*(?:\{|query\b|mutation\b|subscription\b|fragment\b)", first["query"]):
+    if isinstance(first, dict) and isinstance(first.get("query"), str) and _DOCUMENT.match(first["query"]):
         return True
     if isinstance(first, dict) and "persistedQuery" in str(first.get("extensions")):
         return True
