@@ -19,7 +19,7 @@ Status: beta (0.1). Rules, settings and tool names may still change.
 | Race | Sends up to 30 requests so that they complete at the same moment, and compares with sending them in turn. |
 | GraphQL | Loads schemas, writes and sends operations from them, checks the endpoint. |
 | Sequencer | Tests how random session and other tokens are. |
-| Scripts | Endpoints, secrets, DOM sinks, vulnerable libraries and source maps in captured JavaScript. |
+| Scripts | Endpoints, secrets, DOM sinks, source maps and libraries with known problems (74 are recognised, from their text or the address a page loads them from) in captured JavaScript. |
 
 Each one can be switched off in the plugin's settings. Reload the plugin after a change.
 
@@ -117,9 +117,12 @@ For a live loop, start the Lanius engine with `LANIUS_PLUGIN_DEV_MODE=1` and add
 ```
 plugin/backend/   the engine side, a file or two per tab; common_*.py is shared with Thornhook AI
 plugin/ui/        the Thornhook tab
-plugin/resources/ example rules and the list of vulnerable libraries
+plugin/resources/ example rules and the list of libraries with known problems
 tools/build.py    integrity, deterministic package, optional Ed25519 signature
+tools/libraries.py makes the library list from the retire.js repository
 tests/            run against a real Lanius engine
 ```
+
+The library list is made from [retire.js](https://github.com/RetireJS/retire.js) by Erlend Oftedal and contributors, which is under the Apache License 2.0. Its license and notice are in `plugin/resources/`. This covers that list only.
 
 The plugin uses only the public `lanius_sdk` and mitmproxy APIs, and contains no Lanius code.

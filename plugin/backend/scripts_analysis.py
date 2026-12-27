@@ -13,6 +13,8 @@ import re
 from collections import Counter
 from typing import Any, Iterable, Mapping, Sequence
 
+from .scripts_libraries import advisories, find_libraries
+
 SNIPPET = 48
 MAX_FINDINGS = 200
 MAX_ENDPOINTS = 3000
@@ -76,21 +78,6 @@ SOURCES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("document.cookie", re.compile(r"\bdocument\.cookie\b")),
 )
 _MESSAGE_LISTENER = re.compile(r"""addEventListener\s{0,3}\(\s{0,3}["']message["']|\bonmessage\s{0,3}=(?!=)""")
-
-# name, patterns whose first group is the version
-LIBRARIES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
-    ("jquery", (re.compile(r"jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)"),
-                re.compile(r"""\bjquery\s{0,3}[:=]\s{0,3}["'](\d+\.\d+\.\d+)["']"""))),
-    ("jquery-ui", (re.compile(r"jQuery UI - v(\d+\.\d+\.\d+)"),)),
-    ("angularjs", (re.compile(r"AngularJS v(1\.\d+\.\d+)"),)),
-    ("bootstrap", (re.compile(r"Bootstrap v(\d+\.\d+\.\d+)"),)),
-    ("moment", (re.compile(r"//! version : (\d+\.\d+\.\d+)[\s\S]{0,200}?momentjs\.com"),
-                re.compile(r"""moment\.version\s{0,3}=\s{0,3}["'](\d+\.\d+\.\d+)["']"""))),
-    ("handlebars", (re.compile(r"[Hh]andlebars v(\d+\.\d+\.\d+)"),)),
-    ("dompurify", (re.compile(r"DOMPurify (\d+\.\d+\.\d+)"),)),
-    ("vue", (re.compile(r"Vue\.js v(\d+\.\d+\.\d+)"),)),
-)
-_LODASH_VERSION = re.compile(r"""\bVERSION\s{0,3}=\s{0,3}["'](4\.\d+\.\d+)["']""")
 
 
 def mask(value: str) -> str:
@@ -249,37 +236,6 @@ def find_sinks(text: str, hidden: Hidden) -> dict[str, Any]:
     }
 
 
-def find_libraries(text: str) -> list[dict[str, str]]:
-    found: dict[str, str] = {}
-    for name, patterns in LIBRARIES:
-        for pattern in patterns:
-            match = pattern.search(text)
-            if match:
-                found.setdefault(name, match.group(1))
-                break
-    if "lodash" in text.lower():
-        match = _LODASH_VERSION.search(text)
-        if match:
-            found.setdefault("lodash", match.group(1))
-    return [{"name": name, "version": version} for name, version in found.items()]
-
-
-def _version(value: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in re.findall(r"\d+", value)[:3])
-
-
-def advisories(libraries: Iterable[Mapping[str, str]], database: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Known problems for the libraries found, from the bundled list."""
-    out = []
-    for library in libraries:
-        for entry in database.get(library["name"], []):
-            version = _version(library["version"])
-            low = _version(entry.get("from", "0.0.0"))
-            if low <= version < _version(entry["below"]):
-                out.append({**entry, "library": library["name"], "version": library["version"]})
-    return out
-
-
 def source_map_reference(text: str, headers: Sequence[Sequence[str]] = ()) -> str | None:
     for name, value in headers:
         if str(name).lower() in ("sourcemap", "x-sourcemap"):
@@ -311,8 +267,9 @@ def source_map(text: str) -> dict[str, Any] | None:
     }
 
 
-def analyze_text(text: str, database: Mapping[str, Any]) -> dict[str, Any]:
-    libraries = find_libraries(text)
+def analyze_text(text: str, database: Mapping[str, Any], addresses: Iterable[str] = ()) -> dict[str, Any]:
+    """addresses: where the script is from, or where a page loads its scripts from."""
+    libraries = find_libraries(text, database, addresses)
     secrets, hidden = find_secrets(text)
     return {
         "bytes": len(text),

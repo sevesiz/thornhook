@@ -60,7 +60,7 @@ function librariesBlock(libraries, advisories) {
   return section('Libraries', list.length,
     table(['Library', 'Version'], list.map((l) => [l.name, l.version])),
     advisories.length ? table(['Advisory', 'Severity', 'Fixed in', 'Summary'], advisories.map((a) => [
-      `${a.library} ${a.version}: ${a.id}`, a.severity, a.below, a.summary])) : null);
+      `${a.library} ${a.version}: ${a.id}`, a.severity, a.unfixed || a.id === 'EOL' ? '-' : a.below, a.summary])) : null);
 }
 
 function mapsBlock(maps) {

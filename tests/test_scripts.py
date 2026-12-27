@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import gzip
-import importlib.util
+import importlib
 import json
 import random
 import string
 import sys
 import time
+import types
 from typing import Any
 
 import pytest
@@ -19,15 +20,18 @@ PLUGIN_ID = "sevesiz.thornhook"
 
 
 def _load(name: str):
-    spec = importlib.util.spec_from_file_location(f"th_{name}", ROOT / "plugin" / "backend" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    """A module of the backend without its package, which needs the Lanius SDK."""
+    if "th_backend" not in sys.modules:
+        package = types.ModuleType("th_backend")
+        package.__path__ = [str(ROOT / "plugin" / "backend")]
+        sys.modules["th_backend"] = package
+    return importlib.import_module(f"th_backend.{name}")
 
 
 sa = _load("scripts_analysis")
-DATABASE = json.loads((ROOT / "plugin" / "resources" / "js_advisories.json").read_text(encoding="utf-8"))
+sl = _load("scripts_libraries")
+regex_guard = _load("regex_guard")
+DATABASE = json.loads((ROOT / "plugin" / "resources" / "js_libraries.json").read_text(encoding="utf-8"))
 
 AWS = "AKIA" + "IOSFODNN7EXAMPLQ"
 GOOGLE = "AIza" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY"
@@ -72,15 +76,100 @@ def test_sinks_sources_and_message_listeners() -> None:
     assert [item["checks_origin"] for item in dom["message_listeners"]] == [False, True]
 
 
+def _ids(name: str, version: str) -> set[str]:
+    return {a["id"] for a in sl.advisories([{"name": name, "version": version}], DATABASE)}
+
+
 def test_libraries_and_advisories() -> None:
-    libraries = sa.find_libraries(SCRIPT)
+    libraries = sl.find_libraries(SCRIPT, DATABASE)
     assert libraries == [{"name": "jquery", "version": "1.12.4"}]
-    ids = {a["id"] for a in sa.advisories(libraries, DATABASE)}
-    assert {"CVE-2015-9251", "CVE-2019-11358", "CVE-2020-11022", "CVE-2020-11023"} <= ids
+    ids = {a["id"] for a in sl.advisories(libraries, DATABASE)}
+    assert {"CVE-2015-9251", "CVE-2019-11358", "CVE-2020-11022", "CVE-2020-11023", "EOL"} <= ids
     assert "CVE-2012-6708" not in ids  # fixed in 1.9.0
-    assert sa.advisories([{"name": "jquery", "version": "3.7.1"}], DATABASE) == []
-    assert {a["id"] for a in sa.advisories([{"name": "bootstrap", "version": "4.1.0"}], DATABASE)} == {"CVE-2019-8331"}
-    assert sa.advisories([{"name": "bootstrap", "version": "3.4.1"}], DATABASE) == []
+    assert sl.advisories([{"name": "jquery", "version": "3.7.1"}], DATABASE) == []
+    assert _ids("bootstrap", "4.1.0") >= {"CVE-2019-8331"}
+    assert "CVE-2019-8331" not in _ids("bootstrap", "3.4.1")
+    assert _ids("no such library", "1.0.0") == set()
+
+
+@pytest.mark.parametrize("text, name, version", [
+    ("/*!\r\n * Vue.js v2.6.14\r\n", "vue", "2.6.14"),
+    ("/*! DataTables 1.10.20\n", "jquery.datatables", "1.10.20"),
+    ("/** @license React v16.4.1\n * react-dom.production.min.js", "react-dom", "16.4.1"),
+    ("/* axios v0.21.0 | (c) 2020 by Matt Zabriskie */", "axios", "0.21.0"),
+    ('tinyMCEPreInit={};majorVersion:"4",minorVersion:"9.2",releaseDate:"2019"', "tinyMCE", "4.9.2"),
+    ('dojo.version={major:1,minor:14,patch:3,flag:""', "dojo", "1.14.3"),
+    ("/*! @license DOMPurify 2.0.8 | (c) Cure53", "dompurify", "2.0.8"),
+    ("/** @license lodash */var VERSION='4.17.4';", "lodash", "4.17.4"),
+    ("/*! jQuery UI - v1.12.1 - 2016-09-14\n", "jquery-ui", "1.12.1"),
+])
+def test_libraries_told_from_their_text(text: str, name: str, version: str) -> None:
+    found = sl.find_libraries(f"var before;\n{text}\nvar after;", DATABASE)
+    assert {"name": name, "version": version} in found
+    assert sl.advisories(found, DATABASE)
+
+
+def test_libraries_told_from_an_address() -> None:
+    def found(address: str) -> list[tuple[str, str]]:
+        return [(item["name"], item["version"]) for item in sl.find_libraries("", DATABASE, [address])]
+
+    assert found("https://cdn.test/ajax/libs/jquery/1.12.4/jquery.min.js?x=1") == [("jquery", "1.12.4")]
+    assert found("https://app.test/js/jquery-1.7.min.js") == [("jquery", "1.7")]
+    assert found("https://app.test/js/jquery-3.5.1.slim.min.js") == [("jquery", "3.5.1")]
+    assert found("https://cdn.test/npm/mathjax@2.7.1/MathJax.js") == [("mathjax", "2.7.1")]
+    # The newest 3.x, whichever that is.
+    assert found("https://cdn.test/npm/mathjax@3/es5/tex-mml-chtml.js") == []
+    assert found("https://cdn.test/npm/mathjax@2.7/MathJax.js") == []
+    # Another library, a content hash, and a version that belongs to the query.
+    assert found("https://app.test/textangular-1.2.3.js") == []
+    assert found("https://app.test/svelte-890f984e77ad.js") == []
+    assert found("https://app.test/app.js?v=/1.12.4/jquery.js") == []
+
+
+def test_script_addresses_of_a_page() -> None:
+    page = """<script src="/a.js"></script><SCRIPT async src='//cdn.test/b.js?x=1&amp;y=2'></SCRIPT><script src=c.js></script>
+        <script data-src="no.js">var s = 1;</script><script src="data:text/javascript,1"></script><script src="/a.js"></script>"""
+    assert sl.script_addresses(page, "https://app.test/shop/") == [
+        "https://app.test/a.js", "https://cdn.test/b.js?x=1&y=2", "https://app.test/shop/c.js"]
+
+
+def test_versions_compare_with_their_prereleases() -> None:
+    order = ["1.8.3-beta", "1.8.3", "1.8.4", "1.9", "1.10.0", "2.0.0-rc.1", "2.0.0-rc.2", "2.0.0"]
+    for low, high in zip(order, order[1:]):
+        assert sl.at_least(high, low) and not sl.at_least(low, high)
+    assert sl.at_least("1.9", "1.9.0") and sl.at_least("1.9.0", "1.9")
+
+
+def test_the_version_that_fixes_everything() -> None:
+    assert sl.fixed_in(sl.advisories([{"name": "jquery", "version": "1.12.4"}], DATABASE)) == "3.5.0"
+    assert sl.fixed_in(sl.advisories([{"name": "angularjs", "version": "1.8.3"}], DATABASE)) is None
+
+
+def test_the_library_list_is_sound() -> None:
+    libraries = DATABASE["libraries"]
+    assert len(libraries) > 60
+    resources = ROOT / "plugin" / "resources"
+    assert "Apache License" in (resources / "retire-js-LICENSE.txt").read_text(encoding="utf-8")
+    assert "Erlend Oftedal" in (resources / "retire-js-NOTICE.txt").read_text(encoding="utf-8")
+    for name, entry in libraries.items():
+        for anchor, before, after, pattern, *_ in entry["content"]:
+            assert len(anchor) >= 4 and before + after <= 20_000, name
+            assert regex_guard.problem(pattern) is None, name
+        for pattern in entry["address"] + entry["file"]:
+            assert regex_guard.problem(pattern) is None, name
+        for advisory in entry["advisories"]:
+            assert advisory["severity"] in sl.SEVERITIES and advisory["id"] and advisory["summary"], name
+            assert not sl.at_least(advisory.get("from", "0"), advisory["below"]), name
+
+
+def test_a_script_made_of_anchors_is_fast() -> None:
+    """The text a pattern starts from, over and over, with what follows left almost right."""
+    started = time.process_time()
+    for entry in DATABASE["libraries"].values():
+        for item in entry["content"]:
+            for filling in ("a", '="1.2.3",'):
+                sl._in_text((item[0] + filling) * (100_000 // len(item[0])), item)
+    assert time.process_time() - started < 10
 
 
 def test_source_map_reference_and_summary() -> None:
@@ -142,7 +231,9 @@ def test_passive_check_reports_and_keeps_a_summary(host) -> None:
     })
     titles = {issue.title for issue in issues}
     assert "Stripe secret key in client-side code" in titles
-    assert "jquery 1.12.4: CVE-2020-11022" in titles
+    library = next(issue for issue in issues if issue.title.startswith("jquery 1.12.4 has "))
+    assert library.severity == "medium" and "CVE-2020-11022" in library.detail and "3.5.0 or later" in library.remediation
+    assert sum("jquery" in title for title in titles) == 1  # one issue, not one for each advisory
     assert "postMessage handler without an origin check" in titles
     assert all(STRIPE not in json.dumps(issue.evidence) + issue.detail for issue in issues)
     # Not a script or page: ignored.
@@ -162,8 +253,9 @@ def test_passive_check_reports_and_keeps_a_summary(host) -> None:
 
     hosts = asyncio.run(invoke("scripts-hosts"))["hosts"]
     assert hosts == [{"host": "app.test", "scripts": 1, "endpoints": hosts[0]["endpoints"], "secrets": hosts[0]["secrets"],
-                      "advisories": 4, "maps": 1, "unchecked_listeners": 1}]
+                      "advisories": hosts[0]["advisories"], "maps": 1, "unchecked_listeners": 1}]
     detail = asyncio.run(invoke("scripts-host", host="app.test"))
+    assert hosts[0]["advisories"] == len(detail["advisories"]) >= 5
     assert "/api/v2/orders" in detail["endpoints"] and "/v1/secret-admin" in detail["endpoints"]
     assert detail["libraries"] == {"jquery": "1.12.4"}
     assert detail["scripts"]["https://app.test/static/app.js"]["source_map"] == "app.min.js.map"
@@ -174,6 +266,27 @@ def test_passive_check_reports_and_keeps_a_summary(host) -> None:
     assert asyncio.run(invoke("scripts-host", host="app.test")) == detail
     assert asyncio.run(invoke("scripts-forget"))["cleared"] == 1
     assert asyncio.run(invoke("scripts-hosts"))["hosts"] == []
+
+
+def test_a_page_names_the_libraries_it_loads(host) -> None:
+    host.enable(PLUGIN_ID)
+    page = {"url": "https://app.test/", "scheme": "https", "host": "app.test", "port": 443, "path": "/",
+            "response_headers": [["Content-Type", "text/html"]],
+            "response_body": '<script src="https://cdn.test/ajax/libs/lodash.js/4.17.4/lodash.min.js"></script>'
+                             '<script src="/js/jquery-3.4.1.min.js"></script><script src="/js/jquery-1.12.4.min.js"></script>'}
+    issues = {issue.evidence["library"] + " " + issue.evidence["version"]: issue for issue in _passive(host)(page)}
+    assert set(issues) == {"lodash 4.17.4", "jquery 3.4.1", "jquery 1.12.4"}
+    assert issues["lodash 4.17.4"].evidence["script"] == "https://cdn.test/ajax/libs/lodash.js/4.17.4/lodash.min.js"
+    assert "which https://app.test/ loads" in issues["lodash 4.17.4"].detail
+
+    import asyncio
+
+    detail = asyncio.run(host.registry.invoke_action(f"{PLUGIN_ID}.scripts-host", {"location": "plugin", "host": "app.test"}))
+    assert detail["libraries"] == {"jquery": "3.4.1, 1.12.4", "lodash": "4.17.4"}
+    assert {a["version"] for a in detail["advisories"] if a["library"] == "jquery"} == {"3.4.1", "1.12.4"}
+    # A page that loads nothing known leaves nothing behind.
+    assert _passive(host)({**page, "host": "b.test", "url": "https://b.test/", "response_body": "<script src=/app.js></script>"}) == []
+    assert len(asyncio.run(host.registry.invoke_action(f"{PLUGIN_ID}.scripts-hosts", {"location": "plugin"}))["hosts"]) == 1
 
 
 @pytest.mark.asyncio

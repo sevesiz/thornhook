@@ -34,12 +34,16 @@ from .scripts_analysis import (
     source_map_reference,
 )
 from .common_replay import unpack
+from .scripts_libraries import SEVERITIES, advisories, fixed_in, script_addresses
 from .spec import ModuleSpec
 
 MAX_SCRIPTS_PER_HOST = 300
 MAX_SECRETS_PER_HOST = 200
 MAX_LISTENERS_PER_HOST = 100
 MAX_MAPS_PER_HOST = 100
+MAX_VERSIONS_PER_HOST = 20  # of one library
+MAX_ADVISORIES_TOLD = 40  # to an agent; some libraries have more than a hundred
+MAX_ADVISORIES_LISTED = 25  # in the text of an issue
 STORAGE_PREFIX = "scripts."  # + a hash: storage keys allow [A-Za-z0-9._-] only, up to 128
 HOSTS_KEY = "scripts-hosts"
 PASSIVE_LIMIT = 1024 * 1024  # what Lanius hands to a passive check
@@ -94,7 +98,7 @@ def _key(host: str) -> str:
 def _empty_summary() -> dict[str, Any]:
     return {
         "scripts": {}, "endpoints": [], "secrets": [], "sinks": {}, "sources": {},
-        "listeners": [], "libraries": {}, "advisories": [], "maps": [], "pending": {},
+        "listeners": [], "libraries": {}, "maps": [], "pending": {},
     }
 
 
@@ -113,6 +117,32 @@ def _decode_body(flow: Mapping[str, Any]) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _versions(joined: str | None) -> list[str]:
+    """The versions of one library in a summary: "1.12.4, 3.5.0"."""
+    return joined.split(", ") if joined else []
+
+
+def _library_issue(url: str, library: Mapping[str, str], problems: list[dict[str, Any]]) -> ScanIssue:
+    """One issue for a library, however many advisories it has."""
+    name, version, address = library["name"], library["version"], library.get("address")
+    listed = [f"- {p['id']} ({p['severity']}{'' if p.get('unfixed') or p['id'] == 'EOL' else ', fixed in ' + p['below']}): {p['summary']}{' ' + p['link'] if p.get('link') else ''}"
+              for p in problems[:MAX_ADVISORIES_LISTED]]
+    if len(problems) > len(listed):
+        listed.append(f"and {len(problems) - len(listed)} more, listed under Scripts in the Thornhook tab.")
+    where = f"the version string in {url}" if not address else f"the address {address}" + ("" if address == url else f", which {url} loads")
+    fixed = fixed_in(problems)
+    return ScanIssue(
+        title=f"{name} {version}: {problems[0]['id']}" if len(problems) == 1 else f"{name} {version} has {len(problems)} known problems",
+        severity=problems[0]["severity"],
+        confidence="tentative",
+        detail=f"Detected from {where}. Whether a problem is exploitable depends on how the page uses the library.\n\n" + "\n".join(listed),
+        remediation=f"Update {name} to {fixed} or later." if fixed else
+                    f"Replace {name} or move to a release line that is still maintained: not all of this is fixed in any version.",
+        evidence={"url": url, **({"script": address} if address and address != url else {}), "library": name, "version": version},
+        fingerprint=f"thornhook:library:{name}:{version}",
+    )
+
+
 class Scripts:
     def __init__(self, context: PluginContext) -> None:
         self.context = context
@@ -123,9 +153,9 @@ class Scripts:
     def database(self) -> Mapping[str, Any]:
         if self._database is None:
             try:
-                self._database = json.loads(self.context.resources.read_text("js_advisories.json"))
+                self._database = json.loads(self.context.resources.read_text("js_libraries.json"))
             except (PluginApiError, OSError, ValueError):
-                self.context.log.warning("advisory list unavailable", exc_info=True)
+                self.context.log.warning("library list unavailable", exc_info=True)
                 self._database = {}
         return self._database
 
@@ -183,10 +213,13 @@ class Scripts:
                         endpoints=summary["endpoints"], secrets=summary["secrets"])
             return self._map_issues(url, summary)
         texts = scripts_in(snapshot)
-        if not texts:
+        addresses = script_addresses(body, url) if kind == "html" else [url]
+        if not texts and not addresses:
             return []
         text = "\n;\n".join(texts)
-        result = analyze_text(text, self.database)
+        result = analyze_text(text, self.database, addresses)
+        if not texts and not result["libraries"]:
+            return []
         reference = source_map_reference(text, snapshot.get("response_headers") or [])
         self._merge(host, url, result=result, reference=reference)
         return self._issues(url, result)
@@ -239,12 +272,9 @@ class Scripts:
                         summary["listeners"].append(item)
                         changed = True
                 for library in result["libraries"]:
-                    if summary["libraries"].get(library["name"]) != library["version"]:
-                        summary["libraries"][library["name"]] = library["version"]
-                        changed = True
-                for advisory in result["advisories"]:
-                    if advisory not in summary["advisories"]:
-                        summary["advisories"].append(advisory)
+                    versions = _versions(summary["libraries"].get(library["name"]))
+                    if library["version"] not in versions and len(versions) < MAX_VERSIONS_PER_HOST:
+                        summary["libraries"][library["name"]] = ", ".join([*versions, library["version"]])
                         changed = True
             known = set(summary["endpoints"])
             for endpoint in endpoints:
@@ -289,17 +319,11 @@ class Scripts:
             for secret in result["secrets"]
             if secret["severity"] != "info"
         ]
-        for advisory in result["advisories"]:
-            issues.append(ScanIssue(
-                title=f"{advisory['library']} {advisory['version']}: {advisory['id']}",
-                severity=advisory["severity"],
-                confidence="tentative",
-                detail=f"{advisory['summary']}. Detected from the version string in {url}; "
-                       f"fixed in {advisory['below']}. Whether it is exploitable depends on how the page uses it.",
-                remediation=f"Update {advisory['library']} to {advisory['below']} or later.",
-                evidence={"url": url},
-                fingerprint=f"thornhook:library:{advisory['library']}:{advisory['version']}:{advisory['id']}",
-            ))
+        for library in result["libraries"]:
+            name, version = library["name"], library["version"]
+            problems = [a for a in result["advisories"] if (a["library"], a["version"]) == (name, version)]
+            if problems:
+                issues.append(_library_issue(url, library, problems))
         unchecked = [item for item in result["dom"]["message_listeners"] if not item["checks_origin"]]
         if unchecked:
             issues.append(ScanIssue(
@@ -327,7 +351,7 @@ class Scripts:
                 evidence={"url": url, "sources": summary["sample_sources"][:10]},
                 fingerprint=f"thornhook:sourcemap:{url}",
             ))
-        issues += self._issues(url, {"secrets": summary["secrets"], "advisories": [], "dom": {"message_listeners": []}})
+        issues += self._issues(url, {"secrets": summary["secrets"], "libraries": [], "advisories": [], "dom": {"message_listeners": []}})
         return issues
 
     # -- actions ------------------------------------------------------------------------
@@ -338,7 +362,7 @@ class Scripts:
             summary = self.context.storage.get(_key(host), _empty_summary())
             out.append({
                 "host": host, "scripts": len(summary["scripts"]), "endpoints": len(summary["endpoints"]),
-                "secrets": len(summary["secrets"]), "advisories": len(summary["advisories"]),
+                "secrets": len(summary["secrets"]), "advisories": len(self._advisories(summary)),
                 "maps": len(summary["maps"]),
                 "unchecked_listeners": sum(1 for item in summary["listeners"] if not item["checks_origin"]),
             })
@@ -349,7 +373,13 @@ class Scripts:
         self._finish(site)
         summary = self.context.storage.get(_key(site), _empty_summary())
         pending = summary.pop("pending", None)
+        summary["advisories"] = self._advisories(summary)
         return {"host": site, **summary, **({"not_read_in_full": pending} if pending else {})}
+
+    def _advisories(self, summary: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Looked up when asked for, so that a newer list also counts for what was seen before."""
+        return advisories([{"name": name, "version": version} for name, versions in summary["libraries"].items()
+                           for version in _versions(versions)], self.database)
 
     def _known(self, text: Any) -> str:
         """The summary meant by a host, a host and port, or an address."""
@@ -398,6 +428,10 @@ class Scripts:
             return shape in paths or (shape.endswith("/") and any(p.startswith(shape) for p in paths))
 
         useful = {url: s for url, s in summary["scripts"].items() if s["secrets"] or s["sinks"] or s["source_map"] or s["endpoints"] > 1}
+        problems = sorted(summary["advisories"], key=lambda a: SEVERITIES.index(a["severity"]))
+        summary["advisories"] = problems[:MAX_ADVISORIES_TOLD]
+        if len(problems) > MAX_ADVISORIES_TOLD:
+            summary["advisories_left_out"] = len(problems) - MAX_ADVISORIES_TOLD
         return {"host": summary["host"], "never_requested": [e for e in summary["endpoints"] if not known(e)],
                 **({} if complete else {"note": f"never_requested was compared with the newest {MAX_PAGES * 100} requests only"}),
                 **{k: v for k, v in summary.items() if k not in ("host", "scripts")}, "scripts": useful}
@@ -420,7 +454,7 @@ class Scripts:
                 raise ScriptsError("this response is not a source map")
             return {"url": url, "kind": kind, "source_map": summary}
         texts = scripts_in(snapshot) if kind else [body]
-        result = analyze_text("\n;\n".join(texts), self.database)
+        result = analyze_text("\n;\n".join(texts), self.database, script_addresses(body, url) if kind == "html" else [url])
         result["source_map"] = source_map_reference("\n".join(texts), flow.get("response_headers") or [])
         return {"url": url, "kind": kind or "text", "inline_scripts": len(texts) if kind == "html" else None, **result}
 

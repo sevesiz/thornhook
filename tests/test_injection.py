@@ -205,10 +205,10 @@ def test_script_states() -> None:
 def test_large_and_broken_pages_are_read_quickly() -> None:
     for page in ("<" * 500_000, "<a " * 200_000, "<a b='" * 100_000, "<!--" * 200_000, "<script>" + "'\\" * 200_000,
                  "<script>" + "/" * 100_000, "<script>" + "`${" * 100_000, "<div class=x>text</div>" * 40_000, "<textarea>" * 50_000):
-        started = time.perf_counter()
+        started = time.process_time()
         context.attempts(page, "marker", "run")
         context.runs(page, "x", "run")
-        assert time.perf_counter() - started < 4, page[:20]
+        assert time.process_time() - started < 4, page[:20]
 
 
 # --- templates -------------------------------------------------------------------------------------
