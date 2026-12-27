@@ -298,7 +298,7 @@ async def test_a_sweep_answers_with_findings_only() -> None:
     checks.context.scanner = SimpleNamespace(start=start)
     result = await checks.sweep(["f1"], [])
     assert [f["check"] for f in result["found"]] == ["check-cors"]
-    assert (result["still_running"], result["nothing_found"], result["errors"], result["not_scanned"]) == (0, 3, [], {})
+    assert (result["still_running"], result["nothing_found"], result["errors"], result["not_scanned"]) == (0, 6, [], {})
     with pytest.raises(checks_module.ChecksError, match="checks are"):
         await checks.sweep(["f1"], ["list"])
 
@@ -310,6 +310,7 @@ def test_the_number_of_requests_is_known_before_a_scan() -> None:
     assert needed["check-header-injection"] == 3 * 5  # three segments, two values
     assert needed["check-traversal"] == len(checks_module.TRAVERSAL_PAYLOADS) and needed["check-bypass"] == 0
     assert 15 < checks_module.requests_needed({**item, "status": 403}, everything)["check-bypass"] <= 30
+    assert (needed["check-sql"], needed["check-xss"], needed["check-ssti"]) == (17 * 3, 7 * 3, 8 * 3)  # not /api/orders
     assert checks_module.requests_needed(item, ["check-cors"]) == {"check-cors": 4}
 
 

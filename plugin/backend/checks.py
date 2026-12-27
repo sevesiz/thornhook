@@ -1,11 +1,12 @@
 """Extra active scanner checks (see checks_logic.py for what they send).
 
 CORS trust, host header override, 401/403 bypass, path traversal and
-response header injection. SQL errors, reflection, template injection and
-open redirects are left to the official Dynamic Audit plugin.
+response header injection; injection.py adds SQL injection, cross-site
+scripting and template injection. Open redirects are left to the official
+Dynamic Audit plugin.
 
 They are ordinary Lanius active checks: they run only when a scan is started,
-from the Issues tab or from the Thornhook tab. The two that fill insertion
+from the Issues tab or from the Thornhook tab. Those that fill insertion
 points send through the scan job. The others need more than the job's sender
 allows (a changed path, or a header together with a cache buster), so they
 resend through the engine themselves, GET and HEAD only; Lanius's scope
@@ -48,6 +49,8 @@ from .checks_logic import (
 from .common_flows import unknown
 from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, shared_pacer
 from .common_replay import GATEWAY, REFUSED, ended_login, replay_send, stored_request, unanswered, with_cache_buster
+from .injection import SQL_REQUESTS, SSTI_REQUESTS, XSS_REQUESTS, Injection
+from .injection_logic import takes_a_value
 from .spec import ModuleSpec
 
 READ_METHODS = ("GET", "HEAD")
@@ -98,13 +101,18 @@ def requests_needed(item: Mapping[str, Any], checks: list[str]) -> dict[str, int
     """The most each check sends for a captured GET request, without repeats for a busy server."""
     parts = urlsplit(item["url"])
     segments = [s for s in parts.path.split("/") if s]
-    points = [*parse_qsl(parts.query, keep_blank_values=True), *((str(i), s) for i, s in enumerate(segments, 1))]
+    values = parse_qsl(parts.query, keep_blank_values=True)
+    points = [*values, *((str(i), s) for i, s in enumerate(segments, 1))]
+    tried = len(values) + sum(takes_a_value("path", str(i), s, len(segments)) for i, s in enumerate(segments, 1))
     most = {
         "check-cors": len(cors_origins(parts.hostname or "")),
         "check-host": len(HOST_HEADERS),
         "check-bypass": 3 + len(URL_HEADERS) + len(IP_HEADERS) + len(bypass_paths(parts.path or "/")) if item["status"] in (401, 403) else 0,
         "check-traversal": len(TRAVERSAL_PAYLOADS) * sum(takes_a_file(name, value) for name, value in points),
         "check-header-injection": len(split_payloads("", "X")) * len(points),
+        "check-sql": SQL_REQUESTS * tried,
+        "check-xss": XSS_REQUESTS * tried,
+        "check-ssti": SSTI_REQUESTS * tried,
     }
     return {check: most[check] for check in checks}
 
@@ -458,12 +466,17 @@ CATALOGUE: tuple[tuple[str, str, str, bool], ...] = (
     ("check-bypass", "401/403 bypass", "Only for a refused request: other spellings of the path and proxy override headers. Up to 22 requests.", True),
     ("check-traversal", "Path traversal", "Inputs that look like a file name: tries to read /etc/passwd or win.ini. Up to 6 requests per input.", False),
     ("check-header-injection", "Response header injection", "Line breaks in every input. 3 requests per input.", False),
+    ("check-sql", "SQL injection", "A quote, then conditions that are always true or always false. They only narrow a query and never change data by themselves. Mostly 3 to 9 requests per input, up to 17.", False),
+    ("check-xss", "Cross-site scripting", "Where does the value land in the page, and would a script run there? 1 request per input, up to 7 when it comes back.", False),
+    ("check-ssti", "Template injection", "A multiplication in the syntax of common template engines. 1 request per input, up to 8 when the server fails or calculates.", False),
 )
 
 
 def start(context: PluginContext) -> list[Any]:
     checks = Checks(context, shared_pacer(context))
+    injection = Injection(checks.pacer, usable)
     handlers = {
+        "check-sql": injection.sql, "check-xss": injection.xss, "check-ssti": injection.ssti,
         "check-cors": checks.cors, "check-host": checks.host_override, "check-bypass": checks.access_bypass,
         "check-traversal": checks.traversal, "check-header-injection": checks.header_injection,
     }
@@ -487,8 +500,8 @@ def start(context: PluginContext) -> list[Any]:
 
     context.mcp.register_tool("checks_start", checks_start, description=(
         f"Scan up to {MAX_AT_ONCE} captured GET requests in one call and get the findings: CORS trust, host header override, 401/403 bypass, "
-        "path traversal, response header injection. Give one flow_id for each endpoint that takes input, answers with user data or was refused. "
-        "Leave checks_to_run out for all; that takes about 10 requests for each flow_id and 3 more for each path segment and query value. A request whose login has ended is reported, not scanned."))
+        "path traversal, response header injection, SQL injection, cross-site scripting, template injection. Give one flow_id for each endpoint that takes input, answers with user data or was refused. "
+        "Leave checks_to_run out for all; that takes about 10 requests for each flow_id, 12 more for each query value and 3 to 12 for each path segment, and the budget must have room for up to 35 for each. A request whose login has ended is reported, not scanned."))
     context.mcp.register_tool("checks_status", checks_status, description="Progress of Thornhook scanner checks.", read_only=True)
     return []
 
@@ -496,6 +509,6 @@ def start(context: PluginContext) -> list[Any]:
 SPEC = ModuleSpec(
     id="checks",
     title="Scanner checks",
-    summary="CORS trust, host header override, 401/403 bypass, path traversal and response header injection.",
+    summary="CORS trust, host header override, 401/403 bypass, path traversal, header, SQL and template injection, cross-site scripting.",
     start=start,
 )

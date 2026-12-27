@@ -14,7 +14,7 @@ Status: beta (0.1). Rules, settings and tool names may still change.
 | --- | --- |
 | Authorization | Sends requests again as other users, or with no login, and flags access that is not refused. |
 | Session | Keeps Replay and Fuzzer requests logged in: cookies, tokens from responses, automatic login. |
-| Checks | CORS trust, Host header override, 401/403 bypass, path traversal, response header injection. |
+| Checks | CORS trust, Host header override, 401/403 bypass, path traversal, response header injection, SQL injection, cross-site scripting, template injection. |
 | Rules | Your own passive and active checks, written as short YAML texts. |
 | Race | Sends up to 30 requests so that they complete at the same moment, and compares with sending them in turn. |
 | GraphQL | Loads schemas, writes and sends operations from them, checks the endpoint. |
