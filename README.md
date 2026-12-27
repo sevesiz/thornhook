@@ -4,7 +4,7 @@
 
 An unofficial web security testing toolkit for [Lanius](https://github.com/mirusu400/Lanius), installed as one Lanius plugin. Not affiliated with or endorsed by the Lanius project.
 
-Status: beta (0.1). Rules, settings and tool names may still change.
+Status: beta (0.2). Rules, settings and tool names may still change.
 
 **Test only systems you own or have written permission to test.** Several features send many requests, or requests as another user. Read the rules of the engagement first, and set the request rate to what they allow.
 
