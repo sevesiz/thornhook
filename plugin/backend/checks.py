@@ -70,7 +70,7 @@ class LoginEnded(ChecksError):
 def usable(before: int | None, answers: list[Any], worst: int = GATEWAY) -> None:
     """Refuse to call something clean when no probe reached the application or got past the login."""
     if answers and all(a in REFUSED for a in answers) and before not in REFUSED:
-        raise LoginEnded(f"every probe was refused ({answers[0]}): the login of the captured request does not work any more")
+        raise LoginEnded(f"every probe was refused ({answers[0]}): the server refuses these requests, or the login of the captured request does not work any more")
     if answers and all(a is not None and 300 <= a < 400 for a in answers) and before and before < 300:
         raise LoginEnded(f"every probe was redirected ({answers[0]}): the login of the captured request may have ended")
     reason = unanswered(answers, before, worst)

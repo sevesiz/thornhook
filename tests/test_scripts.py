@@ -287,6 +287,31 @@ def test_the_end_of_a_large_script_is_read_too(host) -> None:
     assert "/api/late" in second["endpoints"] and "not_read_in_full" not in second
 
 
+def test_a_large_script_is_read_once_its_answer_is_stored(host) -> None:
+    """Lanius stores an exchange when the request leaves, and fills in the answer later."""
+    import threading
+
+    from app.db.store import FlowRecord
+
+    host.enable(PLUGIN_ID)
+    check, tool = _passive(host), _tool(host, "scripts_host")
+    body = "/*" + "x" * 1_200_000 + '*/fetch("/api/end");'
+
+    def store(flow_id: str, **answer: Any) -> None:
+        host.store.upsert(FlowRecord(id=flow_id, method="GET", scheme="http", host="app.test", port=80, path=f"/{flow_id}.js", started_at=1.0, **answer))
+
+    answer = {"status_code": 200, "response_headers": [("Content-Type", "application/javascript")], "response_body": body.encode()}
+    store("soon")
+    timer = threading.Timer(0.3, lambda: store("soon", **answer))
+    timer.start()
+    check(_script("app.test", 80, "/soon.js", body[:1024 * 1024], flow_id="soon"))
+    timer.join()
+    assert "/api/end" in tool(host="app.test")["endpoints"]
+    store("never")
+    check(_script("app.test", 80, "/never.js", body[:1024 * 1024], flow_id="never"))
+    assert list(tool(host="app.test")["not_read_in_full"].values()) == ["never"]
+
+
 def test_long_addresses_do_not_outgrow_the_summary_and_issues_are_kept(host) -> None:
     host.enable(PLUGIN_ID)
     check, tool = _passive(host), _tool(host, "scripts_host")

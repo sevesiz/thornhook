@@ -145,6 +145,8 @@ class Scripts:
 
     def _whole(self, flow_id: str) -> dict[str, Any]:
         flow = self.context.flows.get(flow_id, in_scope_only=False)
+        if not flow.get("status_code"):  # stored when the request left; the answer follows
+            raise PluginApiError("the answer was not found in the history yet")
         return {**flow, "response_body": _decode_body(flow)}
 
     def _written(self, flow_id: str) -> dict[str, Any]:

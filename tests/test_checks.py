@@ -281,7 +281,7 @@ async def test_a_login_that_ends_during_the_scan_is_an_error() -> None:
     scan.request["status_code"] = 200
     checks.runs[("check-traversal", "f1")] = entry = {"done": 0, "total": 1, "issues": [], "error": None}
     assert await checks.tracked("check-traversal", checks.traversal)(scan) == []
-    assert "does not work any more" in entry["error"]
+    assert "refuses these requests, or the login" in entry["error"]
 
 
 @pytest.mark.asyncio
