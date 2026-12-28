@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "sevesiz.thornhook",
   "name": "Thornhook",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Unofficial testing toolkit for Lanius: authorization checks, session handling, token analysis, script analysis and more.",
   "author": {
     "name": "Sihyeon Park"
@@ -41,7 +41,7 @@
       "backend/common_pace.py": "1bf643364d1b203981139ed278cb0578476adef91d51d2a017cb1ed5d01d7c9d",
       "backend/common_replay.py": "72ac5dd0694f23cfac3191499145e9869fd420e0306074474744d4a3abb69543",
       "backend/common_text.py": "3e479e61fd5f799cc444daae962de585c2622250b51f6d1591af7d1ad5bbb732",
-      "backend/core.py": "18cddc250b3b43c0a7ae946d53416da4fd3f3e12ce8f7d7696ecefddd88a0543",
+      "backend/core.py": "3fa9ffd65f992ba91fdcac083aab49faf3256a7b769242239a3caf06dff34890",
       "backend/graphql.py": "96e4c73861b3c51de31892409372d2e4e8411fbf4ba76ad1a679e9102a2023cd",
       "backend/graphql_schema.py": "2af67fd629103e50a728c02409e1ee9d241a71c6487e81da23a070660b66d065",
       "backend/html_context.py": "66c82435aa36f6f950ee65812d82a28a448c4860d6c27749aeb821225830e07c",

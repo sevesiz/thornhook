@@ -10,7 +10,7 @@ from .common_pace import JITTER_KEY, JITTER_SETTING, RATE_KEY, RATE_SETTING, cla
 from .registry import MODULES
 from .spec import ModuleSpec, setting_key
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 class Toolkit:
