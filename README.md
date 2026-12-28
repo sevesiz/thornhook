@@ -19,7 +19,7 @@ Status: beta (0.2). Rules, settings and tool names may still change.
 | Race | Sends up to 30 requests so that they complete at the same moment, and compares with sending them in turn. |
 | GraphQL | Loads schemas, writes and sends operations from them, checks the endpoint. |
 | Sequencer | Tests how random session and other tokens are. |
-| Scripts | Endpoints, secrets, DOM-based XSS (follows what an attacker controls through the code to a sink), DOM sinks, source maps and libraries with known problems (74 are recognised, from their text or the address a page loads them from) in captured JavaScript. |
+| Scripts | Endpoints, secrets, DOM-based XSS (follows what an attacker controls through the code to a sink, and can try it in a real browser), DOM sinks, source maps and libraries with known problems (74 are recognised, from their text or the address a page loads them from) in captured JavaScript. |
 
 Each one can be switched off in the plugin's settings. Reload the plugin after a change.
 
@@ -93,7 +93,8 @@ An agent connected to Lanius over MCP can use Thornhook's tools too.
 
 - A finding is a reason to look, not proof. A clean result does not mean there is no vulnerability.
 - Scripts and pages are reviewed as they are captured, the first 1 MiB of each. Scripts that are larger are reviewed in full afterwards. "Review script in Thornhook" does it at once.
-- DOM-based XSS is found by reading a script, not by running it. Values that pass between separate script files, through the server or through a bundler's module exports are not followed. Up to 4 seconds of processor time go into one script.
+- The script review finds DOM-based XSS by reading a script, not by running it. "Try in a browser" does run the page. Values that pass between separate script files, through the server or through a bundler's module exports are not followed. Up to 4 seconds of processor time go into one script.
+- "Try in a browser" (Scripts tab, also an active check and an MCP tool) opens a captured page in a headless Chrome, Chromium, Edge or Brave, finds where its parameters, fragment, window name, referrer and messages arrive, and tries values that run script there. What it reports did run, and comes with an address or a line to repeat it. The browser itself cannot reach the network: Thornhook answers it from the history, or sends GET requests to the page's own site at your request rate. Other requests are refused and listed, so a page that needs them may not work fully. Messages are given to the page's own handlers, with a sender whose name begins with the site's name.
 - Requests go through Lanius's scope check and appear in HTTP history. Races use a connection of their own, after the same checks have allowed them.
 - Thornhook sends no telemetry and contacts nobody but the targets you test.
 

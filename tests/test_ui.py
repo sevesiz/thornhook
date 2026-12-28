@@ -172,3 +172,22 @@ def test_a_request_without_an_answer_is_given_up() -> None:
       return { asked, error };
     """)
     assert out["asked"] == [300000] and "did not answer within 5 minutes" in out["error"]
+
+
+def test_a_page_is_tried_in_a_browser_and_the_result_shown() -> None:
+    out = run("""
+      const flow = { source: 'location.hash', sink: 'innerHTML', severity: 'high', confidence: 'firm', notes: [], from: { snippet: 'a' }, to: { snippet: 'b' }, url: 'https://a.test/app.js' };
+      const base = { flow_id: 'f', url: 'https://a.test/', visits: 1, requests: 1, arrives: [], missing: ['https://b.test/x.js (another site, not captured)'], cut: false, error: null, step: 'opening the page', results: [], over: false };
+      const done = { ...base, over: true, step: '', results: [{ result: 'runs', source: 'the fragment (#)', sink: 'innerHTML', proof: 'https://a.test/#<img/src/onerror=alert(origin)>' }] };
+      const started = [];
+      const page = boot({ 'scripts-hosts': () => ({ hosts: [{ host: 'a.test', scripts: 1, secrets: 0, flows: 1, advisories: 0, endpoints: 0 }] }),
+        'scripts-host': () => ({ host: 'a.test', scripts: {}, flows: [flow], secrets: [], libraries: {}, advisories: [], maps: [], sinks: {}, sources: {}, listeners: [], endpoints: [] }),
+        'dom-start': (p) => { started.push(p.url); return { flow_id: 'f', runs: [base] }; }, 'dom-status': () => ({ runs: started.length ? [done] : [] }) });
+      page.nav('scripts'); await sleep(50);
+      page.$('scr-hosts').querySelector('tr.clickable').click(); await sleep(50);
+      [...page.$('scr-detail').querySelectorAll('button')].find((b) => b.textContent === 'Try in a browser').click(); await sleep(60);
+      const first = page.$('scr-tried').textContent; await sleep(1200);
+      return { started, first, then: page.$('scr-tried').textContent, images: page.$('scr-tried').querySelectorAll('img').length };
+    """)
+    assert out["started"] == ["https://a.test/app.js"] and "opening the page" in out["first"]
+    assert "script runs" in out["then"] and "#<img/src/onerror=alert(origin)>" in out["then"] and out["images"] == 0
