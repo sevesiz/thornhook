@@ -85,7 +85,7 @@ function triedBlock(run) {
     `Nothing ran.${run.arrives.length ? ' What an attacker sets does arrive, but not in a form that runs.' : ''}${run.cut ? ' Not everything was tried: the page took too long.' : ''}`;
   return element('details', { open: run.flow_id === mine || run.results.length > 0 },
     element('summary', { textContent: `${run.url} (${run.over ? run.results.length ? [...new Set(run.results.map((r) => RESULTS[r.result]))].join(', ') : run.error ? 'stopped' : 'nothing ran' : 'working'})` }),
-    element('p', { className: run.error ? 'ui-error' : 'muted', textContent: `${state} Opened ${run.visits} times, ${run.requests} requests sent.`.trim() }),
+    element('p', { className: run.error ? 'ui-error' : 'muted', textContent: `${state} Opened ${run.visits} times, ${run.requests} requests sent.${run.views ? ` Looked through ${run.views} views (#/...).` : ''}`.trim() }),
     run.results.length ? table(['Result', 'From', 'To', 'To repeat it'], run.results.map((r) => [
       element('span', { className: r.result === 'held back' ? '' : 'ui-error', textContent: RESULTS[r.result] ?? r.result }), r.source, r.sink, mono(r.proof)])) : null,
     !run.results.length && run.arrives.length ? table(['Arrives from', 'At'], run.arrives.map((a) => [a.source, a.sink])) : null,

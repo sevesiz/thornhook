@@ -14,11 +14,12 @@ that could change data, and other sites, are refused and listed.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import secrets
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
@@ -28,7 +29,7 @@ from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, s
 from .common_replay import CREDENTIALS, REFUSED, replay_send, stored_request
 from .common_text import text_of
 from .dom_browser import Browser, BrowserProblem, Page
-from .dom_logic import Input, address, message, message_inputs, parameter_names, proofs, shown_proof, starts_there
+from .dom_logic import Input, address, message, message_inputs, parameter_names, proofs, route_inputs, routes, shown_proof, starts_there
 from .spec import ModuleSpec
 
 CHECK = "check-dom"
@@ -37,6 +38,11 @@ MAX_VISITS = 40  # times one page is opened
 MAX_SENT = 60  # requests for one page
 MAX_SECONDS = 150.0
 LOAD_WITHIN = 20.0
+VIEW_WITHIN = 4.0  # s for one view of a page that has several
+VIEWS_WITHIN = 60.0
+VIEW_TABS = 3
+VIEWS_SENT = 40  # of MAX_SENT, while looking through the views
+AGAIN = 5  # times the same path is asked for before it counts as polling
 QUIET = 0.5  # s without activity: the page has done what it does by itself
 PAGES = 20  # of 100 requests, newest first
 BEGIN_WITHIN = 10.0
@@ -45,6 +51,7 @@ AGENT_ROOM = 15  # requests a page usually takes at most
 
 _INLINE = re.compile(r"(?is)<script\b([^>]*)>(.*?)</script\s*>")
 _HTML = re.compile(r"text/html|application/xhtml")
+_CHANNEL = re.compile(r"(?i)/(?:socket\.io|engine\.io|sockjs(?:-node)?|signalr)/|[?&]EIO=\d|[?&]transport=(?:long)?polling\b")
 _STALE = frozenset(("if-none-match", "if-modified-since", "range", "content-length", "content-type", "host", "connection", "te"))
 _WHOLE_ADDRESS = 3  # marks of more inputs than this in one value: it is the address itself
 _ORDER = {"script": 0, "code": 1, "markup": 2, "address": 3}
@@ -96,6 +103,9 @@ if (name !== null && window.top === window) window.name = name;
 })();
 //# sourceURL=thornhook:watch"""
 
+_VIEWS = """JSON.stringify([location.hash, ...[...document.querySelectorAll('a[href*="#"]')].slice(0, 300).map((a) => a.getAttribute('href'))])
+//# sourceURL=thornhook:views"""
+
 _CLICK = """(() => {
 let count = 0;
 for (const e of document.querySelectorAll('a[href], area[href], form[action], [formaction]')) {
@@ -140,6 +150,9 @@ class Visit:
         self.last = time.monotonic()
         self.busy = 0
         self.unread = False
+        self.asked: Counter[str] = Counter()
+        self.sent: Counter[str] = Counter()
+        self.links: list[str] = []
 
 
 class Trial:
@@ -154,6 +167,8 @@ class Trial:
         self.scripts: OrderedDict[str, str] = OrderedDict()
         self.end = time.monotonic() + MAX_SECONDS
         self.problem: Exception | None = None
+        self.room = MAX_SENT
+        self.looked = 0
 
     # -- answering the page -----------------------------------------------------------------------
 
@@ -167,8 +182,8 @@ class Trial:
         return [*headers, *(h for h in captured if h[0].lower() in ("user-agent", *CREDENTIALS) and h[0].lower() not in have)]
 
     async def _live(self, url: str, headers: list[list[str]]) -> tuple[int, list[list[str]], bytes] | None:
-        if self.run["requests"] >= MAX_SENT:
-            self._missing(url, f"more than {MAX_SENT} requests")
+        if self.run["requests"] >= self.room:
+            self._missing(url, f"more than {self.room} requests")
             return None
         self.run["requests"] += 1
         status, answered, body, _ = await self.pacer.send(lambda: self.send("GET", url, headers, b"", self.item["http_version"]))
@@ -193,6 +208,8 @@ class Trial:
             visit.went.append(url)  # the page moves on with what it was given; the first page is what counts
         elif kind in ("Image", "Font", "Media", "Ping", "Prefetch", "Manifest", "CSPViolationReport", "Other"):
             pass
+        elif kind == "EventSource" or _CHANNEL.search(url) or "text/event-stream" in str(request.get("headers")):
+            self._missing(url.partition("?")[0], "a live connection, not opened")
         elif request["method"] != "GET":
             self._missing(url, f"{request['method']} is not sent")
         elif url in self.answers:
@@ -200,7 +217,10 @@ class Trial:
         elif not document and url in self.known:
             answer = await asyncio.to_thread(self.fetch, self.known[url])
             self.answers[url] = answer
+        elif _origin(url) == self.origin and kind in ("XHR", "Fetch") and self.mark not in url and visit.sent[url.partition("?")[0]] >= AGAIN:
+            self._missing(url.partition("?")[0], "asked for again and again")
         elif _origin(url) == self.origin and kind != "Stylesheet":
+            visit.sent[url.partition("?")[0]] += 1
             answer = await self._live(url, self._headers(request.get("headers") or {}, document, referrer))
             if answer is not None and not (document and referrer):
                 self.answers[url] = answer
@@ -221,7 +241,8 @@ class Trial:
 
     # -- one visit ---------------------------------------------------------------------------------
 
-    async def visit(self, browser: Browser, values: Mapping[Input, str], *, prove: bool = False) -> Visit:
+    async def visit(self, browser: Browser, values: Mapping[Input, str], *, prove: bool = False, then: Sequence[Mapping[Input, str]] = ()) -> Visit:
+        """Open the page with these values; then: go on to these views of it without loading it again."""
         self.run["visits"] += 1
         visit = Visit()
         url = address(self.page_url, values)
@@ -231,7 +252,7 @@ class Trial:
         tasks: set[asyncio.Task[None]] = set()
         holder: list[Page] = []
 
-        def later(work: Any) -> None:
+        def later(work: Any, counts: bool = True) -> None:
             async def guarded() -> None:
                 visit.busy += 1
                 try:
@@ -241,7 +262,8 @@ class Trial:
                         self.problem = self.problem or exc
                 finally:
                     visit.busy -= 1
-                    visit.last = time.monotonic()
+                    if counts:
+                        visit.last = time.monotonic()
 
             task = asyncio.create_task(guarded())
             tasks.add(task)
@@ -257,10 +279,18 @@ class Trial:
                 visit.hits.append({"kind": "code", "sink": "eval or Function", "value": source[max(0, at - 20000):at + 5000]})
 
         def on_event(method: str, event: dict[str, Any]) -> None:
-            visit.last = time.monotonic()
             if method == "Fetch.requestPaused":
-                later(self._respond(visit, holder[0], event, main, referrer))
-            elif method == "Page.loadEventFired":
+                # A page that polls is never still: what it asks for over and over does not count.
+                asked = urldefrag(event["request"]["url"])[0]
+                visit.asked[asked.partition("?")[0]] += 1
+                counts = not _CHANNEL.search(asked) and visit.asked[asked.partition("?")[0]] <= AGAIN
+                if counts:
+                    visit.last = time.monotonic()
+                later(self._respond(visit, holder[0], event, main, referrer), counts)
+                return
+            if method.startswith(("Page.", "Debugger.")) or method == "Runtime.bindingCalled":
+                visit.last = time.monotonic()
+            if method == "Page.loadEventFired":
                 visit.loaded.set()
             elif method == "Page.javascriptDialogOpening":
                 later(holder[0].call("Page.handleJavaScriptDialog", {"accept": False}))
@@ -294,6 +324,21 @@ class Trial:
             if any(i.source == "message" for i in values):
                 await self._post(page, values)
                 await self._settle(visit)
+            if not values:
+                with contextlib.suppress(BrowserProblem, ValueError):
+                    told = await page.call("Runtime.evaluate", {"expression": _VIEWS, "returnByValue": True})
+                    visit.links = [str(link) for link in json.loads((told.get("result") or {}).get("value") or "[]")]
+            end = time.monotonic() + VIEWS_WITHIN
+            for view in then:
+                if time.monotonic() > min(end, self.end):
+                    self.run["cut"] = True
+                    break
+                self.looked += 1
+                self.run["step"] = f"looking through the views of the page ({self.looked} of {self.run['views']})"
+                visit.asked.clear()
+                visit.loaded.clear()
+                visit.last = time.monotonic()
+                await self._settle(visit, asyncio.create_task(page.call("Page.navigate", {"url": address(self.page_url, view)})), VIEW_WITHIN)
             if prove and self.origin not in visit.ran:
                 clicked = await page.call("Runtime.evaluate", {"expression": _CLICK % json.dumps(self.mark), "returnByValue": True})
                 if (clicked.get("result") or {}).get("value"):
@@ -315,12 +360,19 @@ class Trial:
             await asyncio.shield(page.refuse(event["requestId"]))
             raise
 
-    async def _settle(self, visit: Visit, opened: asyncio.Task[Any] | None = None) -> None:
-        end = min(self.end, time.monotonic() + LOAD_WITHIN)
+    async def _settle(self, visit: Visit, opened: asyncio.Task[Any] | None = None, within: float = LOAD_WITHIN) -> None:
+        end = min(self.end, time.monotonic() + within)
+
+        def there() -> bool:
+            if opened is None or visit.loaded.is_set() or visit.went:
+                return True
+            # Without a loader it only went to another fragment: nothing is loaded.
+            return opened.done() and (opened.exception() is not None or not opened.result().get("loaderId"))
+
         try:
             # A page that moves on before it has loaded, and is kept from it, never says that it has.
             while time.monotonic() < end and self.problem is None and (
-                    visit.busy or time.monotonic() - visit.last < QUIET or not (opened is None or visit.loaded.is_set() or visit.went)):
+                    visit.busy or time.monotonic() - visit.last < QUIET or not there()):
                 await asyncio.sleep(0.05)
         finally:
             if opened is not None:
@@ -361,16 +413,36 @@ class Trial:
             first.hits += again.hits
             first.unread = again.unread
         found = self._arrived(first, inputs)
+        views = route_inputs(routes(list(self.scripts.values()), [*plain.links, run["fragment"]]), parameter_names(list(self.scripts.values())))
+        run["views"] = len(views)
+        if views:
+            inputs = [item for view in views for item in view]
+            numbers = {item: number for number, item in enumerate(inputs)}
+            self.room = VIEWS_SENT
+            marks = [{item: f"{self.mark}{numbers[item]}z" for item in view} for view in views]
+            try:
+                async with asyncio.TaskGroup() as tabs:
+                    seen = [tabs.create_task(self.visit(browser, {}, then=marks[n::VIEW_TABS])) for n in range(min(VIEW_TABS, len(marks)))]
+            except BaseExceptionGroup as several:
+                raise several.exceptions[0] from None
+            self.room = MAX_SENT
+            for tab in seen:
+                found += self._arrived(tab.result(), inputs)
+            # An address nobody declared often shows the first view: name the plain, short one.
+            found.sort(key=lambda f: (_ORDER.get(f[1], 9), ":" in f[0].route, len(f[0].route)))
         run["arrives"] = [{"source": i.told, "sink": sink} for i, _, sink, _ in found][:30]
-        proven: set[tuple[str, str]] = set()
+        proven: set[tuple[str, ...]] = set()
         for number, (item, kind, sink, before) in enumerate(found, 1):
-            if (item.source, item.name) in proven:
+            same = (item.name, sink, before[-60:]) if item.route else ("",)  # one part of the page, shown in several views
+            if (item.source, item.name, item.route) in proven or same in proven:
                 continue
             run["step"] = f"trying what arrives ({number} of {len(found)})"
             if await self._prove(browser, item, kind, sink, before):
-                proven.add((item.source, item.name))
+                proven.add((item.source, item.name, item.route))
+                if item.route:
+                    proven.add(same)
         text = "\n".join(self.scripts.values())
-        if not any(source == "hash" for source, _ in proven) and re.search(r"\blocation\b|document\.URL", text):
+        if not views and not any(p[0] == "hash" for p in proven) and re.search(r"\blocation\b|document\.URL", text):
             # Old jQuery takes a fragment with markup for markup, but one with a plain word for an id.
             await self._prove(browser, Input("hash"), "markup", "a selector", "", blind=True)
 
@@ -401,7 +473,7 @@ class Trial:
 
     def _arrived(self, visit: Visit, inputs: Sequence[Input]) -> list[tuple[Input, str, str, str]]:
         """(input, kind, sink, what stands before it), what matters most first."""
-        out: dict[tuple[str, str, str], tuple[Input, str, str, str]] = {}
+        out: dict[tuple[str, ...], tuple[Input, str, str, str]] = {}
         base = visit.landed or self.page_url
         hits = visit.hits + [{"kind": "address", "sink": "location", "value": url} for url in visit.went]
         for hit in hits:
@@ -418,7 +490,7 @@ class Trial:
                 item, before = inputs[number], value[:at]
                 if hit["kind"] in ("address", "script") and not starts_there(value, before, item.base, base):
                     continue
-                out.setdefault((item.source, item.name, hit["kind"]), (item, hit["kind"], hit["sink"], before))
+                out.setdefault((item.source, item.name, item.route, hit["kind"]), (item, hit["kind"], hit["sink"], before))
         return sorted(out.values(), key=lambda f: _ORDER.get(f[1], 9))
 
     async def _prove(self, browser: Browser, item: Input, kind: str, sink: str, before: str, blind: bool = False) -> bool:
@@ -574,7 +646,7 @@ class Dom:
 
     def _entry(self, flow_id: str, url: str, agent: bool) -> dict[str, Any]:
         run = {"flow_id": flow_id, "url": url, "at": time.time(), "queued": time.monotonic(), "begun": False, "over": False, "agent": agent, "step": "waiting",
-               "visits": 0, "requests": 0, "arrives": [], "results": [], "missing": [], "cut": False, "error": None}
+               "visits": 0, "requests": 0, "arrives": [], "results": [], "missing": [], "views": 0, "fragment": "", "cut": False, "error": None}
         self.runs.pop(flow_id, None)
         self.runs[flow_id] = run
         while len(self.runs) > MAX_RUNS:
@@ -586,12 +658,14 @@ class Dom:
     async def begin(self, event: Mapping[str, Any]) -> dict[str, Any]:
         """Try one captured page: flow_id, or url of a page or of a script that a page loads."""
         flow_id = event.get("flow_id")
-        if not flow_id and event.get("url"):
-            flow_id = await asyncio.to_thread(self._page_of, str(event["url"]))
+        url, fragment = urldefrag(str(event.get("url") or ""))
+        if not flow_id and url:
+            flow_id = await asyncio.to_thread(self._page_of, url)
         item = await asyncio.to_thread(self._stored, flow_id)
         before = self.runs.get(flow_id)
         if before is None or self._settle(before)["over"]:
             run = self._entry(flow_id, item["url"], BY_AGENT.get())
+            run["fragment"] = f"#{fragment}" if fragment else ""
             try:
                 await self.context.scanner.start(CHECK, flow_id, concurrency=1, requests_per_second=await self.pacer.rate())
                 run["queued"] = time.monotonic()

@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import json
 import sys
+import time
 import types
 from types import SimpleNamespace
 from typing import Any
@@ -65,13 +66,37 @@ def test_an_address_keeps_what_was_there() -> None:
     assert logic.address("https://a.test/p?a=1&b=2", values) == "https://a.test/p?a=1&b=%3Cx%3E&n=javascript:f(origin)#<i>"
 
 
+def test_views_come_from_links_and_from_what_a_router_is_told() -> None:
+    script = "const r=[{path:`search`,component:S},{path:'order/:id',component:O},{path:'logout',component:L},{path:'/',component:H}];setCookie({path:'/app',secure:true});i=this.route.snapshot.queryParams.q"
+    found = logic.routes([script], ["#/", "#/help?topic=a"])
+    assert found == {"#/help": ["topic"], "#/order/:id": [], "#/search": []}
+    assert logic.routes([script], ["#top", ""]) == {}  # no sign that this page keeps views there
+    assert logic.parameter_names([script]) == ["q"]
+    views = logic.route_inputs(found, ["q"])
+    order = next(v for v in views if v[0].route == "#/order/:id")
+    assert [i.told for i in order] == ["id in the fragment (#/order/:id)", "q in the fragment (#/order/:id?q=)"]
+    assert logic.address("https://a.test/p?x=1#old", {order[0]: "</b>", order[1]: "<i>"}) == "https://a.test/p?x=1#/order/%3C%2Fb%3E?q=%3Ci%3E"
+    assert logic.address("https://a.test/p", {order[1]: "<i>"}) == "https://a.test/p#/order/1?q=%3Ci%3E"
+
+
 # --- real pages --------------------------------------------------------------------------------
 
 def page(script: str, body: str = "<div id=o></div>") -> str:
     return f"<!doctype html><title>t</title>{body}<script>const o = document.getElementById('o');{script}</script>"
 
 
+def views(show: str) -> str:
+    """A page that keeps its views in the fragment, as frameworks do. show: the code of the view "search"."""
+    return page("const routes = [{ path: `home`, component: 1 }, { path: `item/:id`, component: 2 }, { path: `search`, component: 3 }];"
+                "function go() { const [path, query] = location.hash.slice(2).split('?'), queryParams = Object.fromEntries(new URLSearchParams(query)); o.textContent = '';"
+                "if (path.startsWith('item/')) o.innerHTML = 'Item ' + (window.items ? decodeURIComponent(path.slice(5)) : '');"
+                f"if (path === 'search') {{ {show} }} }}"
+                "addEventListener('hashchange', go); if (!location.hash) location.hash = '#/home'; go();")
+
+
 FOUND = {
+    "view": (views("if (queryParams.q) o.innerHTML = '<b>' + queryParams.q + '</b>'"), "", "runs", "q in the fragment (#/search?q=)"),
+    "part_of_a_view_path": ("<script>window.items = 1</script>" + views(""), "", "runs", "id in the fragment (#/item/:id)"),
     "hash_decoded": (page("o.innerHTML = decodeURIComponent(location.hash.slice(1))"), "", "runs", "the fragment"),
     "parameter": (page("o.innerHTML = 'Results for <b>' + new URLSearchParams(location.search).get('q') + '</b>'"), "q=shoes", "runs", "the parameter q"),
     "parameter_not_in_the_capture": (page("o.innerHTML = new URLSearchParams(location.search).get('msg') || ''"), "", "runs", "the parameter msg"),
@@ -92,6 +117,7 @@ FOUND = {
     "alerts_do_not_stop_it": (page("alert(1); o.innerHTML = decodeURIComponent(location.hash.slice(1))"), "", "runs", "the fragment"),
 }
 SAFE = {
+    "view_as_text": (views("o.textContent = queryParams.q"), ""),
     "encoded_by_the_browser": (page("o.innerHTML = location.hash.slice(1)"), ""),
     "as_text": (page("o.textContent = decodeURIComponent(location.hash.slice(1))"), ""),
     "escaped": (page("o.innerHTML = new URLSearchParams(location.search).get('q').replace(/&/g, '&amp;').replace(/</g, '&lt;')"), "q=1"),
@@ -168,6 +194,56 @@ async def test_what_a_page_may_ask_for() -> None:
     assert [urlsplit(u).path for _, u, _ in sent].count("/p") <= 3  # the fragment does not reach the server: asked once
     assert {urlsplit(u).path for _, u, _ in sent} == {"/p", "/read"} and all(["Cookie", "s=1"] in h for _, _, h in sent)
     assert any("/save" in m and "POST" in m for m in run["missing"]) and any("other.test" in m for m in run["missing"])
+
+
+@needs_browser
+@pytest.mark.asyncio
+async def test_a_page_that_never_stops_asking_is_not_waited_for() -> None:
+    html = page("let n = 0; setInterval(() => { n++; for (const at of ['/socket.io/?EIO=4&t=', '/news?t=', '/same?t=0&']) fetch(at + (at.includes('same') ? '' : n)).catch(() => {}) }, 60);"
+                "new EventSource('/events'); o.innerHTML = decodeURIComponent(location.hash.slice(1))")
+    begun = time.monotonic()
+    run, sent = (await together({"one": None}, lambda browser, _: trial(browser, html, "")))["one"]
+    paths = [urlsplit(url).path for _, url, _ in sent]
+    assert run["results"] and time.monotonic() - begun < 25  # it was 20 seconds for each visit
+    assert paths.count("/news") <= dom.AGAIN * run["visits"] and paths.count("/same") == 1 and not {"/socket.io/", "/events"} & set(paths)
+    assert [m for m in run["missing"] if "live connection" in m] and len(run["missing"]) == 3
+
+
+@needs_browser
+@pytest.mark.asyncio
+async def test_a_problem_in_one_of_the_tabs_is_told_as_it_is() -> None:
+    html = views("fetch('/find?q=' + queryParams.q)")
+
+    async def work(browser: Any, _: Any) -> None:
+        async def send(method: str, url: str, *_: Any) -> Any:
+            if "/find" in url:
+                raise dom.DomError("too many requests")
+            return 200, HTML, html.encode(), "n"
+
+        item = {"url": "https://app.test/p", "headers": [], "status": 200, "http_version": "HTTP/1.1"}
+        with pytest.raises(dom.DomError, match="too many requests"):
+            await dom.Trial(item, {}, None, send, FREE, dom.Dom(SimpleNamespace(), FREE)._entry("f", item["url"], False)).go(browser)
+
+    await together({"one": None}, work)
+
+
+def test_a_browser_that_is_slow_to_end_costs_no_results() -> None:
+    import subprocess
+
+    done = []
+
+    class Slow:
+        def wait(self, seconds: float) -> None:
+            done.append("wait")
+            raise subprocess.TimeoutExpired("chrome", seconds)
+
+        def kill(self) -> None:
+            done.append("kill")
+
+    browser = browser_module.Browser()
+    browser._process = Slow()
+    browser._clean()
+    assert done == ["wait", "kill", "wait"]
 
 
 @needs_browser

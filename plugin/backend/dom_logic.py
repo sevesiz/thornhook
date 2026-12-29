@@ -15,24 +15,35 @@ from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
 MAX_NAMES = 25  # parameters guessed from the scripts
 MAX_MESSAGES = 24
+MAX_ROUTES = 60
 _LEFT_AS_IS = ":/()!*,;@$~-._"  # code that does not decode still gets them
 
 _NAMES = (
-    re.compile(r"""(?i)\b(?:get|has|getAll|\w*param\w*|\w*query\w*)\(\s*["']([\w.\-\[\]]{1,40})["']"""),
+    re.compile(r"""(?i)\b(?:get|has|getAll|\w*param\w*|\w*query\w*)\(\s*["'`]([\w.\-\[\]]{1,40})["'`]"""),
     re.compile(r"[?&#]([A-Za-z_][\w\-]{0,39})="),
     re.compile(r"(?i)\b(?:params|query|qs|args|search|hash)\.([A-Za-z_]\w{0,39})\b"),
 )
+# What only a router hands out: names of the address, wherever they are read.
+_ROUTER_NAMES = (
+    re.compile(r"""\b(?:queryParams|queryParamMap|paramMap|searchParams)\??\.(?:(?:get|has|getAll)\(\s*["'`])?([A-Za-z_][\w\-]{0,39})"""),
+    re.compile(r"\bqueryParams\s*:\s*\{\s*([A-Za-z_]\w{0,39})\s*:"),
+    re.compile(r"\$route\.query\.([A-Za-z_]\w{0,39})"),
+)
+_ROUTE = re.compile(r"""\bpath\s*:\s*(["'`])(/?[\w\-.~:]+(?:/[\w\-.~:?]+)*)\1""")
+_ROUTE_OF = re.compile(r"\b(?:component|components|children|element|loadChildren|loadComponent|redirectTo|redirect|canActivate|lazy)\b")
+_HASH_ROUTE = re.compile(r"""#(!?)/([^"'`\s#<>\\{}$]{0,120})""")
+_LEAVES = re.compile(r"(?i)log-?out|sign-?out|log-?off")
 _READS_ADDRESS = re.compile(r"\blocation\b|URLSearchParams|document\.URL")
 _NOT_NAMES = frozenset((
     "get", "has", "set", "append", "delete", "split", "replace", "slice", "substr", "substring", "indexOf", "length", "toString", "match", "forEach",
-    "keys", "entries", "push", "join", "map", "test", "search", "startsWith", "includes", "charAt", "trim", "getAll", "content-type", "Content-Type"))
-_LISTENS = re.compile(r"""["']message["']\s*,\s*(?:\w+\.)*(\w+)?|\bonmessage\s*=\s*(\w+)?""")
+    "keys", "entries", "push", "join", "map", "pipe", "subscribe", "test", "search", "startsWith", "includes", "charAt", "trim", "getAll", "content-type", "Content-Type"))
+_LISTENS = re.compile(r"""["'`]message["'`]\s*,\s*(?:\w+\.)*(\w+)?|\bonmessage\s*=\s*(\w+)?""")
 _PROPERTY = re.compile(r"(?<=[\w$)\]?])\.([A-Za-z_]\w{0,39})\b(?!\s*\()")
 _CHAIN = re.compile(r"\bdata\??\.([A-Za-z_]\w{0,39})\??\.([A-Za-z_]\w{0,39})\b(?!\s*\()")
 _TAKEN_APART = re.compile(r"\{([\w\s,:]{1,300})\}\s*=\s*")
-_EQUALS = re.compile(r"""\.([A-Za-z_]\w{0,39})\s*[!=]==?\s*["']([^"'\\]{1,60})["']|["']([^"'\\]{1,60})["']\s*[!=]==?\s*(?:\w+\.)*?\w+\.([A-Za-z_]\w{0,39})\b""")
+_EQUALS = re.compile(r"""\.([A-Za-z_]\w{0,39})\s*[!=]==?\s*["'`]([^"'`\\]{1,60})["'`]|["'`]([^"'`\\]{1,60})["'`]\s*[!=]==?\s*(?:\w+\.)*?\w+\.([A-Za-z_]\w{0,39})\b""")
 _SWITCH = re.compile(r"\bswitch\s*\([^(){}]*?\.?([A-Za-z_]\w{0,39})\s*\)")
-_CASE = re.compile(r"""\bcase\s*["']([^"'\\]{1,60})["']""")
+_CASE = re.compile(r"""\bcase\s*["'`]([^"'`\\]{1,60})["'`]""")
 _NOT_DATA = _NOT_NAMES | frozenset((
     "data", "origin", "source", "ports", "innerHTML", "outerHTML", "textContent", "innerText", "body", "href", "style", "location", "document", "window",
     "parentNode", "firstChild", "className", "prototype", "currentTarget", "preventDefault", "log", "parse", "stringify"))
@@ -41,22 +52,27 @@ _NOT_DATA = _NOT_NAMES | frozenset((
 @dataclass(frozen=True, eq=False)
 class Input:
     """One thing an attacker sets. shape: the message, where None stands for the value;
-    as_text: it is sent as JSON text; base: what the captured address had there."""
+    as_text: it is sent as JSON text; base: what the captured address had there; route: the
+    view of a page that keeps its views in the fragment, as "#/order/:id"."""
 
     source: str  # "query", "hash", "window.name", "referrer" or "message"
     name: str = ""
     base: str = ""
     shape: Any = None
     as_text: bool = False
+    route: str = ""
 
     @property
     def told(self) -> str:
+        if self.route:
+            return f"{self.name.lstrip(':')} in the fragment ({self.route}{'' if self.name.startswith(':') else f'?{self.name}='})"
         return {"query": f"the parameter {self.name}", "hash": f"{self.name} in the fragment" if self.name else "the fragment (#)",
                 "message": "a postMessage" + (f" ({self.name})" if self.name else "")}.get(self.source, self.source)
 
 
 def parameter_names(scripts: Sequence[str]) -> list[str]:
     """Names that the scripts of a page read from its address, likely ones first."""
+    sure = dict.fromkeys(m.group(1) for text in scripts for p in _ROUTER_NAMES for m in p.finditer(text[:5_000_000]) if m.group(1) not in _NOT_NAMES)
     near: dict[str, None] = {}
     far: dict[str, None] = {}
     for text in sorted(scripts, key=len)[:40]:
@@ -69,7 +85,38 @@ def parameter_names(scripts: Sequence[str]) -> list[str]:
                 if name in _NOT_NAMES:
                     continue
                 (near if any(-200 < match.start() - at < 1500 for at in places) else far).setdefault(name)
-    return list(dict.fromkeys([*near, *far]))[:MAX_NAMES]
+    return list(dict.fromkeys([*sure, *near, *far]))[:MAX_NAMES]
+
+
+def routes(scripts: Sequence[str], links: Sequence[str]) -> dict[str, list[str]]:
+    """The views of a page that keeps them in its fragment, with the parameter names their
+    links carry. Empty when no link or address of the page has the form "#/view"."""
+    out: dict[str, list[str]] = {}
+    mark = next((f"#{m.group(1)}/" for link in links if (m := _HASH_ROUTE.search(link))), "")
+    if not mark:
+        return out
+
+    def add(path: str, query: str = "") -> None:
+        path = path.strip("/").replace("?", "")  # "?" ends an optional part of a path
+        if path and not _LEAVES.search(path) and (mark + path in out or len(out) < MAX_ROUTES):
+            names = out.setdefault(mark + path, [])
+            names += [n for n, _ in parse_qsl(query, keep_blank_values=True) if n not in names]
+
+    for text in [*links, *scripts]:
+        for match in _HASH_ROUTE.finditer(text[:5_000_000]):
+            path, _, query = match.group(2).partition("?")
+            add(path, query)
+    declared = [m.group(2) for text in scripts for m in _ROUTE.finditer(text[:5_000_000]) if _ROUTE_OF.search(  # in the same object
+        re.split(r"[{}]", text[max(0, m.start() - 120):m.start()])[-1] + " " + re.split(r"[{}]", text[m.end():m.end() + 160])[0])]
+    for path in sorted(dict.fromkeys(declared), key=lambda p: ":" not in p):  # those with a value in them first
+        add(path)
+    return out
+
+
+def route_inputs(found: Mapping[str, Sequence[str]], names: Sequence[str]) -> list[list[Input]]:
+    """What an attacker sets in each view: the parts of its path that vary, and its parameters."""
+    return [[*(Input("hash", part, route=route) for part in route.split("/") if part.startswith(":") and len(part) > 1),
+             *(Input("hash", name, route=route) for name in list(dict.fromkeys([*own, *names]))[:MAX_NAMES])] for route, own in found.items()]
 
 
 def message_inputs(scripts: Sequence[str]) -> list[Input]:
@@ -149,6 +196,11 @@ def address(url: str, values: Mapping[Input, str]) -> str:
         pairs.append(f"{quote(name, safe='')}={quote(wanted.pop(name, value), safe=_LEFT_AS_IS)}")
     pairs += [f"{quote(name, safe='')}={quote(value, safe=_LEFT_AS_IS)}" for name, value in wanted.items()]
     query = "&".join(pairs) if any(i.source == "query" for i in values) else parts.query
+    if route := next((i.route for i in values if i.route), ""):
+        given = {i.name: v for i, v in values.items() if i.route}
+        path = "/".join(quote(given.pop(part, "1"), safe="!*,@$~-._") if part.startswith(":") and len(part) > 1 else part for part in route.split("/"))
+        return urlunsplit(parts._replace(fragment="")) + path + ("?" if given else "") + "&".join(
+            f"{quote(name, safe='')}={quote(value, safe=_LEFT_AS_IS)}" for name, value in given.items())
     fragment = "&".join([*(v.replace("%", "%25") for i, v in values.items() if i.source == "hash" and not i.name),
                          *(f"{quote(i.name, safe='')}={quote(v, safe=_LEFT_AS_IS)}" for i, v in values.items() if i.source == "hash" and i.name)])
     return urlunsplit(parts._replace(query=query, fragment=fragment))

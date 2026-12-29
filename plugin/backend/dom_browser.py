@@ -82,6 +82,8 @@ class Browser:
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic",
             "--disable-background-networking", "--disable-component-update", "--disable-domain-reliability", "--disable-sync", "--disable-extensions",
             "--disable-default-apps", "--no-pings", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--mute-audio",
+            # Several pages are open at once: those behind must not get their timers late.
+            "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
             "--password-store=basic", "--use-mock-keychain", "--disable-features=IsolateOrigins,site-per-process,HttpsUpgrades,Translate",
             "about:blank"]
         hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
@@ -119,8 +121,9 @@ class Browser:
                 self._process.wait(5)
             except subprocess.TimeoutExpired:
                 self._process.kill()
-                self._process.wait(5)
-        for _ in range(30):  # its other processes let go of the files a moment later
+                with contextlib.suppress(subprocess.TimeoutExpired):  # a busy computer: no reason to lose what was found
+                    self._process.wait(15)
+        for _ in range(100):  # its other processes let go of the files a moment later
             if not self._profile or not os.path.isdir(self._profile):
                 return
             shutil.rmtree(self._profile, ignore_errors=True)
