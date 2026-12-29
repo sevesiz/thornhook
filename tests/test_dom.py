@@ -70,13 +70,29 @@ def test_views_come_from_links_and_from_what_a_router_is_told() -> None:
     script = "const r=[{path:`search`,component:S},{path:'order/:id',component:O},{path:'logout',component:L},{path:'/',component:H}];setCookie({path:'/app',secure:true});i=this.route.snapshot.queryParams.q"
     found = logic.routes([script], ["#/", "#/help?topic=a"])
     assert found == {"#/help": ["topic"], "#/order/:id": [], "#/search": []}
-    assert logic.routes([script], ["#top", ""]) == {}  # no sign that this page keeps views there
+    assert logic.routes([script], ["#top", ""]) == {"/order/:id": [], "/search": []}  # no sign that this page keeps views in the fragment
     assert logic.parameter_names([script]) == ["q"]
     views = logic.route_inputs(found, ["q"])
     order = next(v for v in views if v[0].route == "#/order/:id")
     assert [i.told for i in order] == ["id in the fragment (#/order/:id)", "q in the fragment (#/order/:id?q=)"]
     assert logic.address("https://a.test/p?x=1#old", {order[0]: "</b>", order[1]: "<i>"}) == "https://a.test/p?x=1#/order/%3C%2Fb%3E?q=%3Ci%3E"
     assert logic.address("https://a.test/p", {order[1]: "<i>"}) == "https://a.test/p#/order/1?q=%3Ci%3E"
+
+
+def test_views_with_addresses_and_views_in_views() -> None:
+    script = "r=[{path:'/a',component:A,children:[{path:'b/:id',component:B},{path:'/abs',component:C}]},{path:'c',component:D}]"
+    assert logic.routes([script], ["/app/a?z=1", "/other"], "/app/") == {"/app/a/b/:id": [], "/app/a": ["z"], "/app/abs": [], "/app/c": []}
+    item = logic.route_inputs({"/app/a/b/:id": []}, ["q"])[0]
+    assert [i.told for i in item] == ["id in the path (/app/a/b/:id)", "the parameter q of the view /app/a/b/:id"]
+    assert logic.address("https://a.test/p?x=1#f", {item[0]: "a/b", item[1]: "<i>"}) == "https://a.test/app/a/b/a%2Fb?q=%3Ci%3E"
+
+
+def test_where_a_page_keeps_its_login() -> None:
+    answer = {"user": {"id": 7, "name": "A"}, "accessToken": "T0K"}
+    script = ("const KEY = 'app_jwt'; localStorage.getItem(KEY); sessionStorage.getItem(`id`); JSON.parse(localStorage.getItem('currentUser')); localStorage.token;"
+              "localStorage.getItem('theme'); localStorage.getItem('refresh_token'); localStorage.setItem('x', 1); JSON.parse(localStorage.getItem('cart'))")
+    assert logic.login_storage([script], "T0K", answer) == {
+        "localStorage": {"app_jwt": "T0K", "currentUser": json.dumps(answer), "token": "T0K"}, "sessionStorage": {"id": "7"}}
 
 
 # --- real pages --------------------------------------------------------------------------------
@@ -94,7 +110,16 @@ def views(show: str) -> str:
                 "addEventListener('hashchange', go); if (!location.hash) location.hash = '#/home'; go();")
 
 
+def paths(show: str) -> str:
+    """The same with addresses of their own. The server gives this page for all of them."""
+    return page("const routes = [{ path: '/item/:id', component: 1 }, { path: '/search', component: 2, children: [{ path: 'old', component: 3 }] }, { path: '/about', component: 4 }];"
+                "function go() { const query = new URLSearchParams(location.search); o.textContent = '';"
+                f"if (location.pathname === '/search') {{ {show} }} }}"
+                "addEventListener('popstate', go); go();")
+
+
 FOUND = {
+    "view_with_an_address": (paths("o.innerHTML = query.get('q')"), "", "runs", "the parameter q of the view /search"),
     "view": (views("if (queryParams.q) o.innerHTML = '<b>' + queryParams.q + '</b>'"), "", "runs", "q in the fragment (#/search?q=)"),
     "part_of_a_view_path": ("<script>window.items = 1</script>" + views(""), "", "runs", "id in the fragment (#/item/:id)"),
     "hash_decoded": (page("o.innerHTML = decodeURIComponent(location.hash.slice(1))"), "", "runs", "the fragment"),
@@ -117,6 +142,7 @@ FOUND = {
     "alerts_do_not_stop_it": (page("alert(1); o.innerHTML = decodeURIComponent(location.hash.slice(1))"), "", "runs", "the fragment"),
 }
 SAFE = {
+    "view_with_an_address_as_text": (paths("o.textContent = query.get('q')"), ""),
     "view_as_text": (views("o.textContent = queryParams.q"), ""),
     "encoded_by_the_browser": (page("o.innerHTML = location.hash.slice(1)"), ""),
     "as_text": (page("o.textContent = decodeURIComponent(location.hash.slice(1))"), ""),
@@ -135,7 +161,7 @@ async def trial(browser: Any, html: str, query: str, headers: Any = HTML, answer
     async def send(method: str, url: str, sent_headers: Any, body: bytes, version: str) -> Any:
         sent.append((method, url, sent_headers))
         path = urlsplit(url).path
-        if path == "/p":
+        if path == "/p" or ("popstate" in html and path in ("/search", "/about")):
             return answer(url) if answer else (200, headers, html.encode(), "n")
         return (200, JS, FILES[path].encode(), "n") if path in FILES else (404, HTML, b"none", "n")
 
@@ -244,6 +270,43 @@ def test_a_browser_that_is_slow_to_end_costs_no_results() -> None:
     browser._process = Slow()
     browser._clean()
     assert done == ["wait", "kill", "wait"]
+
+
+@needs_browser
+@pytest.mark.asyncio
+async def test_a_page_is_opened_with_the_login_in_the_history() -> None:
+    html = page("const t = localStorage.getItem('jwt'); if (t && document.cookie.includes('s=1')) fetch('/me', { headers: { Authorization: 'Bearer ' + t } })"
+                ".then((r) => { if (r.ok) o.innerHTML = decodeURIComponent(location.hash.slice(1)) })")
+
+    async def work(browser: Any, case: str) -> Any:
+        async def send(method: str, url: str, headers: Any, *_: Any) -> Any:
+            if urlsplit(url).path == "/me":
+                assert ["Authorization", "Bearer secret-token"] in [[k.title(), v] for k, v in headers]
+                return (401 if case == "ended" else 200), JS, b"{}", "n"
+            return 200, HTML, html.encode(), "n"
+
+        item = {"url": f"https://{case}.test/p", "headers": [["Cookie", "s=1; __Host-bad=\x01; t=2"]], "status": 200, "http_version": "HTTP/1.1"}
+        run = dom.Dom(SimpleNamespace(), FREE)._entry("f", item["url"], False)
+        await dom.Trial(item, {}, None, send, FREE, run, None if case == "without" else {"token": "secret-token", "answer": None}).go(browser)
+        assert "secret-token" not in json.dumps(run)
+        return run
+
+    out = await together({name: name for name in ("works", "ended", "without")}, work)
+    assert {name: (run["login"], [f["result"] for f in run["results"]]) for name, run in out.items()} == {
+        "works": ("accepted", ["runs"]), "ended": ("refused", []), "without": (None, [])}
+
+
+def test_the_login_is_the_newest_that_worked_for_this_site() -> None:
+    def flow(url: str, token: str, status: int = 200, body: str = "", **headers: str) -> dict[str, Any]:
+        return {"url": url, "status_code": status, "response_body": body, "request_headers": [["Authorization", f"Bearer {token}"] if token else ["Accept", "*/*"], *headers.items()]}
+
+    items = [flow("https://b.test/x", "other-site-token"), flow("https://a.test/x", "refused-token", 401),
+             flow("https://api.test/x", "current-token", Origin="https://a.test"), flow("https://a.test/x", "older-token"),
+             flow("https://a.test/login", "", body='{"data": {"token": "current-token", "id": 3}}')]
+    flows = SimpleNamespace(page=lambda **_: {"items": items, "has_more": False})
+    found = dom.Dom(SimpleNamespace(flows=flows), FREE)._login("https://a.test")
+    assert found == {"token": "current-token", "answer": {"data": {"token": "current-token", "id": 3}}}
+    assert dom.Dom(SimpleNamespace(flows=flows), FREE)._login("https://c.test") is None
 
 
 @needs_browser

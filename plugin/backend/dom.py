@@ -29,7 +29,7 @@ from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, s
 from .common_replay import CREDENTIALS, REFUSED, replay_send, stored_request
 from .common_text import text_of
 from .dom_browser import Browser, BrowserProblem, Page
-from .dom_logic import Input, address, message, message_inputs, parameter_names, proofs, route_inputs, routes, shown_proof, starts_there
+from .dom_logic import Input, address, message, login_storage, message_inputs, parameter_names, proofs, route_inputs, routes, shown_proof, starts_there
 from .spec import ModuleSpec
 
 CHECK = "check-dom"
@@ -47,6 +47,7 @@ QUIET = 0.5  # s without activity: the page has done what it does by itself
 PAGES = 20  # of 100 requests, newest first
 BEGIN_WITHIN = 10.0
 MCP_WAIT = 22.0
+_SCHEME = re.compile(r"(?i)^(?:bearer|token|jwt)\s+(\S{8,})$")
 AGENT_ROOM = 15  # requests a page usually takes at most
 
 _INLINE = re.compile(r"(?is)<script\b([^>]*)>(.*?)</script\s*>")
@@ -103,8 +104,21 @@ if (name !== null && window.top === window) window.name = name;
 })();
 //# sourceURL=thornhook:watch"""
 
-_VIEWS = """JSON.stringify([location.hash, ...[...document.querySelectorAll('a[href*="#"]')].slice(0, 300).map((a) => a.getAttribute('href'))])
+# What the page keeps of a login. Runs before its own scripts; what it has set itself stays.
+_STORE = """(() => {
+if (location.origin !== %s) return;
+for (const [store, values] of Object.entries(%s)) for (const [key, value] of Object.entries(values))
+  try { if (window[store].getItem(key) === null) window[store].setItem(key, value); } catch {}
+})();
+//# sourceURL=thornhook:store"""
+
+_VIEWS = """JSON.stringify({ base: document.querySelector('base[href]') ? new URL(document.baseURI).pathname : '/',
+  links: [location.hash, ...[...document.querySelectorAll('a[href*="#"], a[href^="/"]')].slice(0, 300).map((a) => a.getAttribute('href'))] })
 //# sourceURL=thornhook:views"""
+
+# As the "back" button does it: routers follow, and nothing is loaded.
+_GO = """(() => { history.pushState(null, '', %s); dispatchEvent(new PopStateEvent('popstate', { state: null })); })()
+//# sourceURL=thornhook:go"""
 
 _CLICK = """(() => {
 let count = 0;
@@ -153,12 +167,16 @@ class Visit:
         self.asked: Counter[str] = Counter()
         self.sent: Counter[str] = Counter()
         self.links: list[str] = []
+        self.base = "/"
 
 
 class Trial:
     """One captured page, opened as often as it takes."""
 
-    def __init__(self, item: Mapping[str, Any], known: Mapping[str, str], fetch: Any, send: Any, pacer: Pacer, run: dict[str, Any]) -> None:
+    def __init__(self, item: Mapping[str, Any], known: Mapping[str, str], fetch: Any, send: Any, pacer: Pacer, run: dict[str, Any],
+                 login: Mapping[str, Any] | None = None) -> None:
+        self.login = login
+        self.store: dict[str, dict[str, str]] = {}
         self.item, self.known, self.fetch, self.send, self.pacer, self.run = item, known, fetch, send, pacer, run
         self.page_url = urldefrag(item["url"])[0]
         self.origin = _origin(self.page_url)
@@ -187,6 +205,8 @@ class Trial:
             return None
         self.run["requests"] += 1
         status, answered, body, _ = await self.pacer.send(lambda: self.send("GET", url, headers, b"", self.item["http_version"]))
+        if self.store and self.run["login"] != "accepted" and status is not None and any(h[0].lower() == "authorization" for h in headers):
+            self.run["login"] = "refused" if status == 401 else "accepted"
         return None if status is None else (status, answered, body)
 
     def _missing(self, url: str, why: str) -> None:
@@ -318,6 +338,11 @@ class Trial:
                 await page.call("Runtime.addBinding", {"name": self.mark})
             await page.call("Page.addScriptToEvaluateOnNewDocument", {
                 "source": _WATCH % {"report": json.dumps(report), "mark": json.dumps(self.mark), "name": json.dumps(name)}})
+            if self.store:
+                await page.call("Page.addScriptToEvaluateOnNewDocument", {"source": _STORE % (json.dumps(self.origin), json.dumps(self.store))})
+            for cookie in self._cookies():
+                with contextlib.suppress(BrowserProblem):  # one the browser does not accept
+                    await page.call("Network.setCookie", cookie)
             opened = asyncio.create_task(page.call("Page.navigate", {
                 "url": url, **({"referrer": referrer, "referrerPolicy": "unsafeUrl"} if referrer else {})}))
             await self._settle(visit, opened)
@@ -327,7 +352,8 @@ class Trial:
             if not values:
                 with contextlib.suppress(BrowserProblem, ValueError):
                     told = await page.call("Runtime.evaluate", {"expression": _VIEWS, "returnByValue": True})
-                    visit.links = [str(link) for link in json.loads((told.get("result") or {}).get("value") or "[]")]
+                    views = json.loads((told.get("result") or {}).get("value") or "{}")
+                    visit.links, visit.base = [str(link) for link in views.get("links") or []], str(views.get("base") or "/")
             end = time.monotonic() + VIEWS_WITHIN
             for view in then:
                 if time.monotonic() > min(end, self.end):
@@ -338,7 +364,12 @@ class Trial:
                 visit.asked.clear()
                 visit.loaded.clear()
                 visit.last = time.monotonic()
-                await self._settle(visit, asyncio.create_task(page.call("Page.navigate", {"url": address(self.page_url, view)})), VIEW_WITHIN)
+                url = address(self.page_url, view)
+                if urlsplit(url).fragment:
+                    going = page.call("Page.navigate", {"url": url})
+                else:
+                    going = page.call("Runtime.evaluate", {"expression": _GO % json.dumps(url)})
+                await self._settle(visit, asyncio.create_task(going), VIEW_WITHIN)
             if prove and self.origin not in visit.ran:
                 clicked = await page.call("Runtime.evaluate", {"expression": _CLICK % json.dumps(self.mark), "returnByValue": True})
                 if (clicked.get("result") or {}).get("value"):
@@ -352,6 +383,11 @@ class Trial:
         if self.problem is not None:
             raise self.problem
         return visit
+
+    def _cookies(self) -> list[dict[str, str]]:
+        """The cookies of the captured request, for scripts that read them."""
+        pairs = [p.strip().partition("=") for k, v in self.item["headers"] if str(k).lower() == "cookie" for p in str(v).split(";")]
+        return [{"name": name, "value": value, "url": self.page_url} for name, _, value in pairs if name]
 
     async def _respond(self, visit: Visit, page: Page, event: dict[str, Any], main: str, referrer: str) -> None:
         try:
@@ -399,6 +435,13 @@ class Trial:
         run["step"] = "opening the page"
         plain = await self.visit(browser, {})
         self._usable(plain)
+        if self.login:
+            store = login_storage(list(self.scripts.values()), self.login["token"], self.login["answer"])
+            if any(store.values()):
+                self.store = store
+                run["login"], run["step"] = "used", "opening the page with the login"
+                self.answers = {url: answer for url, answer in self.answers.items() if url in self.scripts}  # not what it was told without one
+                plain = await self.visit(browser, {})
         inputs = self._inputs()
         run["step"] = f"looking where {len(inputs)} inputs arrive"
         marked = {item: f"{item.base}{self.mark}{number}z" for number, item in enumerate(inputs)}
@@ -413,7 +456,7 @@ class Trial:
             first.hits += again.hits
             first.unread = again.unread
         found = self._arrived(first, inputs)
-        views = route_inputs(routes(list(self.scripts.values()), [*plain.links, run["fragment"]]), parameter_names(list(self.scripts.values())))
+        views = route_inputs(routes(list(self.scripts.values()), [*plain.links, run["fragment"]], plain.base), parameter_names(list(self.scripts.values())))
         run["views"] = len(views)
         if views:
             inputs = [item for view in views for item in view]
@@ -570,6 +613,27 @@ class Dom:
                 out.setdefault(urldefrag(str(item.get("url")))[0], str(item.get("flow_id")))
         return out
 
+    def _login(self, origin: str) -> dict[str, Any] | None:
+        """The newest token that this page sent to its server, and the JSON it came in."""
+        token = ""
+        for item in self._pages():
+            sent = {str(k).lower(): str(v) for k, v in item.get("request_headers") or []}
+            if item.get("status_code") in REFUSED or origin not in (_origin(str(item.get("url"))), sent.get("origin"), _origin(sent.get("referer") or "http://-")):
+                continue
+            if (m := _SCHEME.match(sent.get("authorization", ""))) or (m := re.match(r"(\S{8,})$", sent.get("x-auth-token", ""))):
+                token = m.group(1)
+                break
+        if not token:
+            return None
+        answer = None
+        for item in self._pages(65536, 5):
+            body = str(item.get("response_body") or "")
+            if token in body and body.lstrip()[:1] == "{":
+                with contextlib.suppress(ValueError):
+                    answer = json.loads(body)
+                    break
+        return {"token": token, "answer": answer}
+
     def _captured(self, flow_id: str) -> tuple[int, list[list[str]], bytes]:
         flow = self.context.flows.get(flow_id, in_scope_only=False)
         return int(flow.get("status_code") or 200), list(flow.get("response_headers") or []), stored_request(flow, flow_id)["response"]
@@ -627,8 +691,9 @@ class Dom:
             async with self.one:
                 run["step"] = "starting the browser"
                 known = await asyncio.to_thread(self._known)
+                login = await asyncio.to_thread(self._login, _origin(item["url"]))
                 async with self.browser() as browser:
-                    await Trial(item, known, self._captured, self.send, self.pacer, run).go(browser)
+                    await Trial(item, known, self._captured, self.send, self.pacer, run, login).go(browser)
         except asyncio.CancelledError:
             run["error"] = "the scan was stopped"
             raise
@@ -646,7 +711,7 @@ class Dom:
 
     def _entry(self, flow_id: str, url: str, agent: bool) -> dict[str, Any]:
         run = {"flow_id": flow_id, "url": url, "at": time.time(), "queued": time.monotonic(), "begun": False, "over": False, "agent": agent, "step": "waiting",
-               "visits": 0, "requests": 0, "arrives": [], "results": [], "missing": [], "views": 0, "fragment": "", "cut": False, "error": None}
+               "visits": 0, "requests": 0, "arrives": [], "results": [], "missing": [], "views": 0, "login": None, "fragment": "", "cut": False, "error": None}
         self.runs.pop(flow_id, None)
         self.runs[flow_id] = run
         while len(self.runs) > MAX_RUNS:

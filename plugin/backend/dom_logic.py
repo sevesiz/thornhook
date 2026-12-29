@@ -53,7 +53,7 @@ _NOT_DATA = _NOT_NAMES | frozenset((
 class Input:
     """One thing an attacker sets. shape: the message, where None stands for the value;
     as_text: it is sent as JSON text; base: what the captured address had there; route: the
-    view of a page that keeps its views in the fragment, as "#/order/:id"."""
+    view of the page it is for, as "#/order/:id", or "/order/:id" for views with an address."""
 
     source: str  # "query", "hash", "window.name", "referrer" or "message"
     name: str = ""
@@ -64,6 +64,8 @@ class Input:
 
     @property
     def told(self) -> str:
+        if self.route.startswith("/"):
+            return f"{self.name[1:]} in the path ({self.route})" if self.name.startswith(":") else f"the parameter {self.name} of the view {self.route}"
         if self.route:
             return f"{self.name.lstrip(':')} in the fragment ({self.route}{'' if self.name.startswith(':') else f'?{self.name}='})"
         return {"query": f"the parameter {self.name}", "hash": f"{self.name} in the fragment" if self.name else "the fragment (#)",
@@ -88,13 +90,34 @@ def parameter_names(scripts: Sequence[str]) -> list[str]:
     return list(dict.fromkeys([*sure, *near, *far]))[:MAX_NAMES]
 
 
-def routes(scripts: Sequence[str], links: Sequence[str]) -> dict[str, list[str]]:
-    """The views of a page that keeps them in its fragment, with the parameter names their
-    links carry. Empty when no link or address of the page has the form "#/view"."""
+def _declared(text: str) -> list[str]:
+    """Paths that a router is told, those inside another one's children joined to it."""
+    found, within = [], []
+    for m in _ROUTE.finditer(text):
+        after = text[m.end():m.end() + 160]
+        if not _ROUTE_OF.search(re.split(r"[{}]", text[max(0, m.start() - 120):m.start()])[-1] + " " + re.split(r"[{}]", after)[0]):  # in the same object
+            continue
+        within = [(end, path) for end, path in within if m.start() < end]
+        path = m.group(2)
+        if within and not path.startswith("/"):
+            path = f"{within[-1][1].rstrip('/')}/{path}"
+        found.append(path)
+        if children := re.search(r"\bchildren\s*:\s*\[", after.split("}")[0]):
+            depth, at = 1, m.end() + children.end()
+            while depth and at < min(len(text), m.end() + 50_000):
+                depth += {"[": 1, "]": -1}.get(text[at], 0)
+                at += 1
+            within.append((at, path))
+    return found
+
+
+def routes(scripts: Sequence[str], links: Sequence[str], base: str = "/") -> dict[str, list[str]]:
+    """The views of a page, with the parameter names their links carry: "#/view" when a link
+    or the address of the page has that form, otherwise addresses below base."""
     out: dict[str, list[str]] = {}
     mark = next((f"#{m.group(1)}/" for link in links if (m := _HASH_ROUTE.search(link))), "")
-    if not mark:
-        return out
+    in_fragment = bool(mark)
+    mark = mark or base
 
     def add(path: str, query: str = "") -> None:
         path = path.strip("/").replace("?", "")  # "?" ends an optional part of a path
@@ -102,21 +125,69 @@ def routes(scripts: Sequence[str], links: Sequence[str]) -> dict[str, list[str]]
             names = out.setdefault(mark + path, [])
             names += [n for n, _ in parse_qsl(query, keep_blank_values=True) if n not in names]
 
-    for text in [*links, *scripts]:
+    for text in [*links, *scripts] if in_fragment else ():
         for match in _HASH_ROUTE.finditer(text[:5_000_000]):
             path, _, query = match.group(2).partition("?")
             add(path, query)
-    declared = [m.group(2) for text in scripts for m in _ROUTE.finditer(text[:5_000_000]) if _ROUTE_OF.search(  # in the same object
-        re.split(r"[{}]", text[max(0, m.start() - 120):m.start()])[-1] + " " + re.split(r"[{}]", text[m.end():m.end() + 160])[0])]
+    declared = [path for text in scripts for path in _declared(text[:5_000_000])]
     for path in sorted(dict.fromkeys(declared), key=lambda p: ":" not in p):  # those with a value in them first
         add(path)
+    for link in links if not in_fragment else ():
+        path, _, query = link.partition("#")[0].partition("?")
+        if path in out:
+            add(path[len(base):], query)
+    return out
+
+
+_STORED = re.compile(r"""\b(localStorage|sessionStorage)\.(?:getItem\(\s*(?:(["'`])([^"'`]{1,80})\2|([A-Za-z_$][\w$]*))\s*\)|([A-Za-z_]\w{0,60})\b(?!\s*\())""")
+_TOKEN_KEY = re.compile(r"(?i)token|jwt|bearer|auth|session|credential")
+_OBJECT_KEY = re.compile(r"(?i)user|auth|session|account|login|token|credential")
+_OTHER_KEY = re.compile(r"(?i)csrf|xsrf|refresh|tmp|temp|expir|guest|redirect|device|push")
+
+
+def _leaves(value: Any, out: dict[str, str]) -> dict[str, str]:
+    if isinstance(value, Mapping):
+        for key, inner in value.items():
+            if isinstance(inner, (Mapping, list)):
+                _leaves(inner, out)
+            elif inner is not None:
+                out.setdefault(str(key).lower(), inner if isinstance(inner, str) else json.dumps(inner))
+    elif isinstance(value, list):
+        for inner in value[:3]:
+            _leaves(inner, out)
+    return out
+
+
+def login_storage(scripts: Sequence[str], token: str, answer: Any) -> dict[str, dict[str, str]]:
+    """What a page would keep of its login in localStorage and sessionStorage, for the keys
+    its scripts read. answer: the JSON that the server gave the token in, or None."""
+    out: dict[str, dict[str, str]] = {"localStorage": {}, "sessionStorage": {}}
+    leaves = _leaves(answer, {})
+    for text in scripts:
+        for m in _STORED.finditer(text[:5_000_000]):
+            key = m.group(3) or m.group(5) or ""
+            if m.group(4):
+                told = re.search(rf"""(?<![\w$.]){re.escape(m.group(4))}\s*=\s*["'`]([^"'`]{{1,80}})["'`]""", text)
+                key = told.group(1) if told else ""
+            if not key or key in ("length", "getItem") or _OTHER_KEY.search(key) or key in out[m.group(1)]:
+                continue
+            if re.search(r"JSON\.parse\(\s*(?:window\.)?$", text[max(0, m.start() - 24):m.start()]):
+                if _OBJECT_KEY.search(key):
+                    out[m.group(1)][key] = json.dumps(answer if isinstance(answer, Mapping) else dict.fromkeys(("token", "accessToken", "access_token"), token))
+            elif key.lower() in leaves:
+                out[m.group(1)][key] = leaves[key.lower()]
+            elif _TOKEN_KEY.search(key):
+                out[m.group(1)][key] = token
     return out
 
 
 def route_inputs(found: Mapping[str, Sequence[str]], names: Sequence[str]) -> list[list[Input]]:
     """What an attacker sets in each view: the parts of its path that vary, and its parameters."""
-    return [[*(Input("hash", part, route=route) for part in route.split("/") if part.startswith(":") and len(part) > 1),
-             *(Input("hash", name, route=route) for name in list(dict.fromkeys([*own, *names]))[:MAX_NAMES])] for route, own in found.items()]
+    def item(route: str, name: str) -> Input:
+        return Input("query" if route.startswith("/") else "hash", name, route=route)
+
+    return [[*(item(route, part) for part in route.split("/") if part.startswith(":") and len(part) > 1),
+             *(item(route, name) for name in list(dict.fromkeys([*own, *names]))[:MAX_NAMES])] for route, own in found.items()]
 
 
 def message_inputs(scripts: Sequence[str]) -> list[Input]:
@@ -190,7 +261,7 @@ def message(shape: Any, as_text: bool, values: Mapping[str, str]) -> Any:
 def address(url: str, values: Mapping[Input, str]) -> str:
     """The address with values for its parameters and fragment; the rest stays."""
     parts = urlsplit(url)
-    wanted = {i.name: v for i, v in values.items() if i.source == "query"}
+    wanted = {i.name: v for i, v in values.items() if i.source == "query" and not i.route}
     pairs = []
     for name, value in parse_qsl(parts.query, keep_blank_values=True):
         pairs.append(f"{quote(name, safe='')}={quote(wanted.pop(name, value), safe=_LEFT_AS_IS)}")
@@ -199,7 +270,8 @@ def address(url: str, values: Mapping[Input, str]) -> str:
     if route := next((i.route for i in values if i.route), ""):
         given = {i.name: v for i, v in values.items() if i.route}
         path = "/".join(quote(given.pop(part, "1"), safe="!*,@$~-._") if part.startswith(":") and len(part) > 1 else part for part in route.split("/"))
-        return urlunsplit(parts._replace(fragment="")) + path + ("?" if given else "") + "&".join(
+        start = f"{parts.scheme}://{parts.netloc}" if route.startswith("/") else urlunsplit(parts._replace(fragment=""))
+        return start + path + ("?" if given else "") + "&".join(
             f"{quote(name, safe='')}={quote(value, safe=_LEFT_AS_IS)}" for name, value in given.items())
     fragment = "&".join([*(v.replace("%", "%25") for i, v in values.items() if i.source == "hash" and not i.name),
                          *(f"{quote(i.name, safe='')}={quote(v, safe=_LEFT_AS_IS)}" for i, v in values.items() if i.source == "hash" and i.name)])
