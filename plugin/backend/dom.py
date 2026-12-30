@@ -29,7 +29,7 @@ from .common_pace import BY_AGENT, Pacer, Throttled, agent_limits, agent_room, s
 from .common_replay import CREDENTIALS, REFUSED, replay_send, stored_request
 from .common_text import text_of
 from .dom_browser import Browser, BrowserProblem, Page
-from .dom_logic import Input, address, message, login_storage, message_inputs, parameter_names, proofs, route_inputs, routes, shown_proof, starts_there
+from .dom_logic import Input, address, message, login_storage, message_inputs, parameter_names, proofs, route_inputs, routes, shown_proof, starts_there, view_names
 from .spec import ModuleSpec
 
 CHECK = "check-dom"
@@ -456,7 +456,8 @@ class Trial:
             first.hits += again.hits
             first.unread = again.unread
         found = self._arrived(first, inputs)
-        views = route_inputs(routes(list(self.scripts.values()), [*plain.links, run["fragment"]], plain.base), parameter_names(list(self.scripts.values())))
+        scripts = list(self.scripts.values())
+        views = route_inputs(routes(scripts, [*plain.links, run["fragment"]], plain.base), view_names(scripts, parameter_names(scripts)))
         run["views"] = len(views)
         if views:
             inputs = [item for view in views for item in view]

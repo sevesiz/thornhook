@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
 MAX_NAMES = 25  # parameters guessed from the scripts
+MAX_VIEW_NAMES = 50  # the same for the views of a router, which cost no requests
 MAX_MESSAGES = 24
 MAX_ROUTES = 60
 _LEFT_AS_IS = ":/()!*,;@$~-._"  # code that does not decode still gets them
@@ -29,7 +30,16 @@ _ROUTER_NAMES = (
     re.compile(r"\bqueryParams\s*:\s*\{\s*([A-Za-z_]\w{0,39})\s*:"),
     re.compile(r"\$route\.query\.([A-Za-z_]\w{0,39})"),
 )
-_ROUTE = re.compile(r"""\bpath\s*:\s*(["'`])(/?[\w\-.~:]+(?:/[\w\-.~:?]+)*)\1""")
+# How the views of a router read them. Their scripts do not mention the address itself.
+_VIEW_NAMES = (
+    re.compile(r"""\.(?:get|getAll|has)\(\s*["'`]([A-Za-z_][\w.\-\[\]]{0,39})["'`]\s*\)"""),
+    re.compile(r"\bquery\??\.([A-Za-z_]\w{0,39})\b(?!\s*\()"),
+)
+_VIEW_TAKES = re.compile(r"\{([\w\s,:$='\"!.]{1,200})\}\s*=\s*[\w$.()]{0,60}\bquery\b")
+_ROUTE = re.compile(r"""\bpath\s*:\s*(["'`])(/|/?[\w\-.~:]+(?:\([^"'`/\s]{1,40}\))?[?*+]?(?:/(?:[\w\-.~:]+(?:\([^"'`/\s]{1,40}\))?[?*+]?|\*))*)\1""")
+_DIGITS_ONLY = re.compile(r":\w+\((?:\\{1,2}d|\[0-9\])[+*]?\)")
+_TOLD_APART = re.compile(r"""\([^"'`/\s]{1,40}\)|[?*+]""")
+_BRACKETS = re.compile(r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|[()\[\]{}]""")
 _ROUTE_OF = re.compile(r"\b(?:component|components|children|element|loadChildren|loadComponent|redirectTo|redirect|canActivate|lazy)\b")
 _HASH_ROUTE = re.compile(r"""#(!?)/([^"'`\s#<>\\{}$]{0,120})""")
 _LEAVES = re.compile(r"(?i)log-?out|sign-?out|log-?off")
@@ -90,25 +100,75 @@ def parameter_names(scripts: Sequence[str]) -> list[str]:
     return list(dict.fromkeys([*sure, *near, *far]))[:MAX_NAMES]
 
 
-def _declared(text: str) -> list[str]:
-    """Paths that a router is told, those inside another one's children joined to it."""
-    found, within = [], []
+def view_names(scripts: Sequence[str], names: Sequence[str]) -> list[str]:
+    """names, and what the views of a router read by name, from any script of the page."""
+    out = dict.fromkeys(names)
+    for text in sorted(scripts, key=len)[:200]:
+        for pattern in _VIEW_NAMES:
+            out.update(dict.fromkeys(m.group(1) for m in pattern.finditer(text[:2_000_000]) if m.group(1) not in _NOT_NAMES))
+        for taken in _VIEW_TAKES.findall(text[:2_000_000]):
+            out.update(dict.fromkeys(n for n in re.findall(r"(?:^|,)\s*([A-Za-z_]\w{0,39})", taken) if n not in _NOT_NAMES))
+        if len(out) >= MAX_VIEW_NAMES:
+            break
+    return list(out)[:MAX_VIEW_NAMES]
+
+
+def _around(text: str, start: int, end: int) -> tuple[str, str, int]:
+    """(what stands before the object that text[start:end] is in, the object without what is
+    nested in it, where the object ends)."""
+    at, depth, own = start, 0, []
+    while at > max(0, start - 3000):
+        at -= 1
+        char = text[at]
+        if char in ")]}":
+            depth += 1
+        elif char in "([{":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth:
+            own.append(char)
+    own = own[::-1]
+    before, depth, last = text[max(0, at - 60):at], 0, end
+    for m in _BRACKETS.finditer(text, end, min(len(text), end + 50_000)):
+        if not depth:
+            own.append(text[last:m.start()])
+        if m.group() in ("(", "[", "{"):
+            depth += 1
+        elif m.group() in (")", "]", "}"):
+            if not depth:
+                return before, "".join(own), m.end()
+            depth -= 1
+        last = m.end()
+    return before, "".join(own) + (text[last:end + 160] if not depth else ""), end
+
+
+def _declared(text: str) -> tuple[list[str], list[tuple[str, bool]], list[str]]:
+    """Paths that a router is told, those inside another one joined to it: children in the
+    object of a route, or further arguments of the call that makes it, as JSX becomes.
+    Then those of them that say more is declared elsewhere (and whether that is in another
+    file for certain), and those that may be that."""
+    found: list[str] = []
+    open_ended: list[tuple[str, bool]] = []
+    loose: list[str] = []
+    within: list[tuple[int, str]] = []
     for m in _ROUTE.finditer(text):
-        after = text[m.end():m.end() + 160]
-        if not _ROUTE_OF.search(re.split(r"[{}]", text[max(0, m.start() - 120):m.start()])[-1] + " " + re.split(r"[{}]", after)[0]):  # in the same object
+        before, own, end = _around(text, m.start(), m.end())
+        if not _ROUTE_OF.search(own):
             continue
-        within = [(end, path) for end, path in within if m.start() < end]
-        path = m.group(2)
+        within = [(until, path) for until, path in within if m.start() < until]
+        path = _TOLD_APART.sub("", _DIGITS_ONLY.sub("1", m.group(2))).rstrip("/")
         if within and not path.startswith("/"):
-            path = f"{within[-1][1].rstrip('/')}/{path}"
+            path = f"{within[-1][1]}/{path}"
+        elif not path.startswith("/"):
+            loose.append(path)
         found.append(path)
-        if children := re.search(r"\bchildren\s*:\s*\[", after.split("}")[0]):
-            depth, at = 1, m.end() + children.end()
-            while depth and at < min(len(text), m.end() + 50_000):
-                depth += {"[": 1, "]": -1}.get(text[at], 0)
-                at += 1
-            within.append((at, path))
-    return found
+        if re.search(r"[\w$)]\s*,\s*$", before):
+            end = _around(text, end, end)[2]
+        within.append((end, path))
+        if m.group(2).endswith("/*") or "loadChildren" in own:
+            open_ended.append((path, "loadChildren" in own))
+    return found, open_ended, loose
 
 
 def routes(scripts: Sequence[str], links: Sequence[str], base: str = "/") -> dict[str, list[str]]:
@@ -120,7 +180,7 @@ def routes(scripts: Sequence[str], links: Sequence[str], base: str = "/") -> dic
     mark = mark or base
 
     def add(path: str, query: str = "") -> None:
-        path = path.strip("/").replace("?", "")  # "?" ends an optional part of a path
+        path = path.strip("/")
         if path and not _LEAVES.search(path) and (mark + path in out or len(out) < MAX_ROUTES):
             names = out.setdefault(mark + path, [])
             names += [n for n, _ in parse_qsl(query, keep_blank_values=True) if n not in names]
@@ -129,8 +189,13 @@ def routes(scripts: Sequence[str], links: Sequence[str], base: str = "/") -> dic
         for match in _HASH_ROUTE.finditer(text[:5_000_000]):
             path, _, query = match.group(2).partition("?")
             add(path, query)
-    declared = [path for text in scripts for path in _declared(text[:5_000_000])]
+    told = [_declared(text[:5_000_000]) for text in scripts]
+    declared = [path for found, _, _ in told for path in found]
+    elsewhere = [f"{start}/{path}" for _, starts, own in told for start, in_a_file in starts
+                 for _, _, loose in told if not (in_a_file and loose is own) for path in loose if path != start]
     for path in sorted(dict.fromkeys(declared), key=lambda p: ":" not in p):  # those with a value in them first
+        add(path)
+    for path in elsewhere:  # guesses, so after what is certain
         add(path)
     for link in links if not in_fragment else ():
         path, _, query = link.partition("#")[0].partition("?")
@@ -187,7 +252,7 @@ def route_inputs(found: Mapping[str, Sequence[str]], names: Sequence[str]) -> li
         return Input("query" if route.startswith("/") else "hash", name, route=route)
 
     return [[*(item(route, part) for part in route.split("/") if part.startswith(":") and len(part) > 1),
-             *(item(route, name) for name in list(dict.fromkeys([*own, *names]))[:MAX_NAMES])] for route, own in found.items()]
+             *(item(route, name) for name in list(dict.fromkeys([*own, *names]))[:MAX_VIEW_NAMES])] for route, own in found.items()]
 
 
 def message_inputs(scripts: Sequence[str]) -> list[Input]:

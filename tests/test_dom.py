@@ -87,6 +87,25 @@ def test_views_with_addresses_and_views_in_views() -> None:
     assert logic.address("https://a.test/p?x=1#f", {item[0]: "a/b", item[1]: "<i>"}) == "https://a.test/app/a/b/a%2Fb?q=%3Ci%3E"
 
 
+def test_views_as_bundlers_and_routers_write_them() -> None:
+    react = 'j.jsxs(R,{children:[j.jsx(T,{path:"/",element:j.jsx(H,{})}),j.jsxs(T,{path:"/admin",element:j.jsx(L,{}),children:[j.jsx(T,{path:"notes",element:j.jsx(N,{})})]}),j.jsx(T,{element:j.jsx(S,{a:"it\'s"}),path:"/safe"})]})'
+    assert set(logic.routes([react], [])) == {"/admin", "/admin/notes", "/safe"}
+    classic = 'h(R,null,h(T,{path:"/admin",element:h(O)},h(T,{path:"notes",element:h(N)}),h(T,{path:"x",element:h(N)})),h(T,{path:"last",element:h(N)}))'
+    assert set(logic.routes([classic], [])) == {"/admin", "/admin/notes", "/admin/x", "/last"}
+    objects = '[{path:"/",element:u.jsx(L,{}),children:[{index:!0,element:u.jsx(H,{})},{path:"shop",element:u.jsx(L,{}),children:[{path:"tags/:tag",element:u.jsx(G,{})}]},{path:"far/*",element:u.jsx(F,{})}]}]'
+    assert set(logic.routes([objects, 'h(T,{path:"deep",element:h(D)})'], [])) == {"/shop", "/shop/tags/:tag", "/far", "/deep", "/far/deep"}
+    lazy = '[{path:"wallet",loadChildren:()=>W},{path:"cart",component:C}]'
+    assert list(logic.routes([lazy, '[{path:"add",component:A}]'], [])) == ["/wallet", "/cart", "/add", "/wallet/add"]
+    vue = r'[{path:"/user/:id(\d+)",component:U,children:[{path:"posts",component:P}]},{path:"/n/:name([a-z]+)?",component:N},{path:"/:rest(.*)*",component:M}]'
+    assert set(logic.routes([vue], [])) == {"/user/1", "/user/1/posts", "/n/:name", "/:rest"}
+
+
+def test_views_read_names_without_mentioning_the_address() -> None:
+    chunk = 'const[t]=e();t.get("term");r.query.memo;const{page:o,sort:i="x"}=n.query;fetch(u).then(k=>k.headers.get("content-type"))'
+    assert logic.parameter_names([chunk]) == []  # not asked of the server
+    assert logic.view_names([chunk], ["q"]) == ["q", "term", "memo", "page", "sort"]
+
+
 def test_where_a_page_keeps_its_login() -> None:
     answer = {"user": {"id": 7, "name": "A"}, "accessToken": "T0K"}
     script = ("const KEY = 'app_jwt'; localStorage.getItem(KEY); sessionStorage.getItem(`id`); JSON.parse(localStorage.getItem('currentUser')); localStorage.token;"
