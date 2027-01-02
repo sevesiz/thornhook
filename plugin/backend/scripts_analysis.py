@@ -58,7 +58,7 @@ _PLACEHOLDER = re.compile(r"(?i)^(?:x+|\*+|your|example|changeme|placeholder|und
 _ENDPOINT = re.compile(
     r"""(?<![\w$\\])["'`]((?:(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s{1,3})?(?:(?:https?:)?//[^\s"'`<>\\]{3,300}|/[A-Za-z0-9_\-.~%:@!$&()*+,;=/?#{}\[\]]{1,300}))["'`]"""
 )
-_NOT_ENDPOINT = re.compile(r"^/(?:/|\*|\s)|[<>]|^/[^A-Za-z0-9_{]|^/$")
+_NOT_ENDPOINT = re.compile(r"^/(?:/|\*|\s)|[<>]|^/[^A-Za-z0-9_{]|^/$|\[\^|\[[^\]]?\w-\w|^[^?#\[]*\[[^\]]*$|^/\w{0,3},\w{1,3}=")  # also pieces of minified code with a regular expression
 _ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|css|map|mp4|webm|mp3)(?:[?#]|$)", re.I)
 
 SINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -80,6 +80,12 @@ SOURCES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("document.cookie", re.compile(r"\bdocument\.cookie\b")),
 )
 _MESSAGE_LISTENER = re.compile(r"""addEventListener\s{0,3}\(\s{0,3}["']message["']|\bonmessage\s{0,3}=(?!=)""")
+
+_OWNER = re.compile(r"([\w$]{1,40})\s{0,3}\.\s{0,3}\Z")
+_CHANNEL = re.compile(r"(?<![\w$.])([\w$]{1,40})\s{0,3}=\s{0,3}new\s{1,3}(?:window\.)?(?:Worker|SharedWorker|WebSocket|EventSource|BroadcastChannel|MessageChannel)\b")
+_CHANNEL_NAME = re.compile(r"(?i)worker|socket|^ws$|channel|^port\d?$|eventsource")
+_WORKER_SCRIPT = re.compile(r"\bimportScripts\s{0,3}\(")
+_NAMED_HANDLER = re.compile(r"\s{0,3},?\s{0,3}([A-Za-z_$][\w$]{0,40})\s{0,3}[,);\n]")
 
 
 def mask(value: str) -> str:
@@ -222,11 +228,19 @@ def find_sinks(text: str, hidden: Hidden) -> dict[str, Any]:
             sinks[name] = {"count": len(matches), "examples": [hidden.snippet(m.start(), m.end()) for m in matches[:3]]}
     sources = {name: len(pattern.findall(text)) for name, pattern in SOURCES}
     listeners = []
+    worker = bool(_WORKER_SCRIPT.search(text))
+    channels = {match.group(1) for match in _CHANNEL.finditer(text)}
     starts = [match for match in _MESSAGE_LISTENER.finditer(text)]
     for index, match in enumerate(starts):
+        owner = _OWNER.search(text, max(0, match.start() - 60), match.start())
+        name = owner.group(1) if owner else ""
+        if name in channels or _CHANNEL_NAME.search(name) or worker and name in ("", "self", "globalThis"):
+            continue  # a worker, socket or port: no other window can send to it
         # Look at the handler only: up to 600 characters, and not into the next listener.
         stop = starts[index + 1].start() if index + 1 < len(starts) else len(text)
         handler = text[match.end():min(match.end() + 600, stop)]
+        if named := _NAMED_HANDLER.match(handler):  # the function stands somewhere else
+            handler += "".join(text[m.end():m.end() + 600] for m in list(re.finditer(rf"\bfunction\s{{1,3}}{re.escape(named.group(1))}\s{{0,3}}\(|(?<![\w$.]){re.escape(named.group(1))}\s{{0,3}}=(?!=)", text))[:3])
         listeners.append({
             "checks_origin": bool(re.search(r"\borigin\b", handler)),
             "snippet": hidden.snippet(match.start(), match.end()),

@@ -182,8 +182,11 @@ class Pacer:
                 await asyncio.sleep(min(left, REREAD_SECONDS))
             self._last = time.monotonic()
 
-    async def send(self, make: Callable[[], Awaitable[T]]) -> T:
-        """Send when it is this request's turn, and again if the server was too busy."""
+    async def send(self, make: Callable[[], Awaitable[T]], patience: float | None = None) -> T:
+        """Send when it is this request's turn, and again if the server was too busy.
+
+        patience: someone waits for this one. When the pause would be longer than these
+        seconds, its answer is returned as it is instead of waiting to send it again."""
         for _ in range(ATTEMPTS):
             await self.wait()
             if BY_AGENT.get():
@@ -193,7 +196,7 @@ class Pacer:
                 status, headers = answer.get("status_code"), answer.get("response_headers")
             else:  # common_replay.replay_send
                 status, headers = answer[0], answer[1]
-            if not self.refused(status, headers):
+            if not self.refused(status, headers) or patience is not None and self.paused_for() > patience:
                 return answer
         raise Throttled(f"the server answered {status} (too busy) {ATTEMPTS} times; not tested")
 

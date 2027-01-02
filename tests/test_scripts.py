@@ -501,3 +501,23 @@ def test_a_secret_is_masked_wherever_it_is_shown() -> None:
         assert STRIPE[8:16] not in example and STRIPE[-12:-4] not in example, gap
     source = json.dumps({"version": 3, "mappings": "", "sources": ["a"], "sourcesContent": [f"fetch('/api/m?key={key}')"]})
     assert key not in json.dumps(sa.source_map(source))
+
+
+@pytest.mark.parametrize(("script", "listeners"), [
+    ("window.addEventListener('message',e=>{run(e.data)})", [False]),
+    ("onmessage=e=>{run(e.data)}", [False]),
+    ("window.addEventListener('message',e=>{if(e.origin!==o)return;run(e.data)})", [True]),
+    ("function receive(e){if(e.origin!==origin||e.source!==win)return;run(e.data)}%swindow.addEventListener('message',receive)" % (";a()" * 300), [True]),
+    ("const receive=e=>{run(e.data)};window.addEventListener('message',receive)", [False]),
+    ("importScripts('/a.js');self.onmessage=({data})=>self.postMessage(run(data))", []),
+    ("const w=new Worker('/a.js');w.onmessage=({data})=>run(data);w.addEventListener('message',run)", []),
+    ("worker.onmessage=({data})=>run(data)", []),
+])
+def test_which_message_listeners_count(script: str, listeners: list[bool]) -> None:
+    found = sa.find_sinks(script, sa.Hidden(script))["message_listeners"]
+    assert [item["checks_origin"] for item in found] == listeners
+
+
+def test_pieces_of_minified_code_are_no_endpoints() -> None:
+    script = """a='/y,Gu=/[A-Za-z*][!#$%&';b="/api/v1/items";c="/shop/[id]/[...rest]";d="/x/[^/]+";e="/a;v=1,2/b";f="/find?q=[a"; """
+    assert sa.find_endpoints(script, sa.Hidden(script)) == ["/api/v1/items", "/shop/[id]/[...rest]", "/a;v=1,2/b", "/find?q=[a"]

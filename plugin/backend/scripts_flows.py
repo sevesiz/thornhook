@@ -103,11 +103,12 @@ class Taint:
 class Thing:
     """An object or array whose properties are followed."""
 
-    __slots__ = ("known", "other")
+    __slots__ = ("known", "other", "whole")
 
     def __init__(self) -> None:
         self.known: dict[str, Value] = {}
         self.other = NOTHING
+        self.whole = False  # what is known replaces what the value itself is made of
 
     def all(self) -> "Value":
         out = self.other
@@ -716,7 +717,7 @@ class Reader:
                 out = value.thing.all()
             else:
                 out = join(value.thing.known.get(key, NOTHING), value.thing.other)
-        if value.taints:
+        if value.taints and not (value.thing is not None and value.thing.whole and key in value.thing.known):
             out = join(out, self._part(value, key))
         return out
 
@@ -834,7 +835,10 @@ class Reader:
             thing.known["searchParams"] = _only(t.but(start=True, decoded=True) for t in first.taints)
             for key in ("hash", "search"):
                 thing.known[key] = _only(t.but(start=False, decoded=False) for t in first.taints)
-            thing.known["href"] = _only(t.but(decoded=False) for t in first.taints)
+            for key in ("href", "toString", "toJSON"):  # begins as the address it was made of
+                thing.known[key] = _only(t.but(decoded=False) for t in first.taints)
+            thing.known["pathname"] = thing.known["hash"]
+            thing.whole = True
             return Value(first.taints, thing=thing)
         elif maker.path in ("String", "Array", "Map", "Set"):
             return first
